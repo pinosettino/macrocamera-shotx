@@ -920,7 +920,8 @@ class MainActivity : Activity() {
         val back = View(this).apply {
             rotation = -9f
             translationX = 2f     // 2 px verso destra
-            translationY = -2f    // 2 px verso l'alto (Y negativa = su)            background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(0xFF0B0B0B.toInt()); setStroke(dp(2), Color.WHITE) }
+            translationY = -2f    // 2 px verso l'alto (Y negativa = su)
+            background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(0xFF0B0B0B.toInt()); setStroke(dp(2), Color.WHITE) }
         }
         pile.addView(back, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.BOTTOM or Gravity.START))
         thumbV = ImageView(this).apply {
