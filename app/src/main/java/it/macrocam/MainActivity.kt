@@ -88,7 +88,7 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val BUILD_TAG = "build 22 · bokeh: elaborazione in background"
+private const val BUILD_TAG = "build 23 · nuovi valori predefiniti"
 private const val BOKEH_GAP_D = 2f          // sotto questa distanza (in diottrie) tra fuoco scelto e minimo il bokeh non serve
 private const val BOKEH_SETTLE_MS = 400L   // attesa perché l'obiettivo raggiunga il nuovo fuoco
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
@@ -561,7 +561,7 @@ class MainActivity : Activity() {
     private var zoomed = false
     private var big = false           // pallino: zoom 10× invece di 5×
     @Volatile private var maxZoom = 1f
-    private var minMul = 1f           // moltiplicatore della distanza minima (impostazioni)
+    private var minMul = 0.55f           // moltiplicatore della distanza minima (impostazioni)
     @Volatile private var gotFocusD = 0f
     /** Ingrandimento in uso: 5× o 10×, ma mai oltre il massimo che il telefono permette. */
     private val zoomF: Float get() = min(if (big) 10f else 5f, max(1f, maxZoom))
@@ -666,9 +666,19 @@ class MainActivity : Activity() {
             System.exit(10)
         }
         prefs = getSharedPreferences("macro", MODE_PRIVATE)
-        minMul = MULS[prefs.getInt("minf", 0).coerceIn(0, MULS.size - 1)]
+        // Build 23: nuovi valori predefiniti, applicati una sola volta anche se c'erano scelte già salvate
+        if (!prefs.getBoolean("defaults23", false)) {
+            prefs.edit()
+                .putBoolean("bokeh", false)   // bokeh spento
+                .putInt("minf", 2)            // distanza minima 0.55× (5.5 cm su un minimo dichiarato di 10 cm)
+                .putInt("fit", 1)             // anteprima adatta alla finestra
+                .putInt("vmode", 0)           // rumore vocale spento
+                .putBoolean("defaults23", true)
+                .apply()
+        }
+        minMul = MULS[prefs.getInt("minf", 2).coerceIn(0, MULS.size - 1)]
         vmode = prefs.getInt("vmode", 0)
-        coverFit = prefs.getInt("fit", 0) == 1
+        coverFit = prefs.getInt("fit", 1) == 1
         bokehOn = prefs.getBoolean("bokeh", false)
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -798,7 +808,7 @@ class MainActivity : Activity() {
         wb = HSlider(this)
         wb.onChange = { f -> onWb(f) }
         wrow.addView(wb, LinearLayout.LayoutParams(0, dp(40), 1f))
-        tvLock = chip("BLOCCATO").apply { setOnClickListener { toggleWbLock() } }
+        tvLock = chip("BLOCKED").apply { setOnClickListener { toggleWbLock() } }
         tvBokeh = chip("BOKEH").apply { visibility = View.GONE; setOnClickListener { toggleBokeh() } }
         topChips.add(tvLock)
         topChips.add(tvBokeh)
