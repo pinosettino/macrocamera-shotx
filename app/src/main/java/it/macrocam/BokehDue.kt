@@ -32,7 +32,7 @@ import kotlin.math.roundToInt
  */
 object BokehDue {
     /** Tolleranza sulla sfocatura: più alta = più cose restano nitide. 1.4 è il valore di partenza (macro, soggetto singolo). */
-    @Volatile var tau = 1.4
+    @Volatile var tau = 2.0
 
     private const val LAVORO = 1000                      // lato lungo per misurare la nitidezza
     private val LATI = intArrayOf(2400, 1600, 1200)      // lato lungo di lavoro; se manca memoria si riprova più piccolo
