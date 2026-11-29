@@ -633,8 +633,9 @@ class MainActivity : Activity() {
     private val zoomOffR = Runnable { zoomed = false; updateReticle(); update() }
     private val hideMsg = Runnable { msgV.visibility = View.GONE }
     private val hidePrompt = Runnable { promptV.visibility = View.GONE }
-    private fun dpf(v: Float) = v * resources.displayMetrics.density
-    private fun dpf(v: Int) = dpf(v.toFloat())
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+    private fun dpf(v: Float): Float = v * resources.displayMetrics.density
+    private fun dpf(v: Int): Float = v * resources.displayMetrics.density    
     
     // =====================================================================
     // Ciclo di vita
