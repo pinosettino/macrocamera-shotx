@@ -576,12 +576,12 @@ class MainActivity : Activity() {
     private var bokehOk = false       // il telefono lo permette: non LEGACY e con fuoco manuale
     private val bokehActive: Boolean get() = bokehOk && bokehOn
 
-    // ---- sequenza bokeh: l'utente scatta la nitida, l'app fa da sola intermedia e vicina ----
-    @Volatile private var seqStep = 0        // 0 = scatto normale; 1, 2, 3 = foto della sequenza in corso
+    // ---- sequenza bokeh: l'utente scatta la nitida, l'app fa da sola la seconda, al minimo del fuoco ----
+    @Volatile private var seqStep = 0        // 0 = scatto normale; 1, 2 = foto della sequenza in corso
     @Volatile private var seqLock = false    // durante la sequenza esposizione e bianco restano fissi
-    private var seqStamp = ""                // nome comune alle tre foto
+    private var seqStamp = ""                // nome comune alle due foto
     private var seqFocus0 = 0f               // fuoco scelto dall'utente (foto nitida)
-    private val seqUris = ArrayList<Uri>()   // le tre foto salvate della sequenza
+    private val seqUris = ArrayList<Uri>()   // le due foto salvate della sequenza
     private val bokehPending = AtomicInteger(0)   // elaborazioni bokeh in corso o in coda
     private var bokehH: Handler? = null
     private lateinit var busyV: BusyArc
@@ -1620,7 +1620,7 @@ class MainActivity : Activity() {
                 seqUris.clear()
                 seqStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 seqLock = true
-                toast("Bokeh: tieni fermo il telefono (3 foto)")
+                toast("Bokeh: tieni fermo il telefono (2 foto)")
                 update()      // porta nell'anteprima il blocco di esposizione e bianco
             } else toast("Fuoco già vicino al minimo: foto normale, senza bokeh")
         }
@@ -1640,11 +1640,10 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Sequenza bokeh, passi 2 e 3: fuoco a metà strada (in diottrie, non in centimetri) tra quello scelto e il
-     * minimo, poi fuoco al minimo. Esposizione e bianco restano quelli della prima foto.
+     * Sequenza bokeh, passo 2: fuoco al minimo. Esposizione e bianco restano quelli della prima foto.
      */
     private fun nextBokehShot(n: Int) {
-        focusD = if (n == 2) (seqFocus0 + effMin) / 2f else effMin
+        focusD = effMin
         seqStep = n
         busySince = System.currentTimeMillis()
         update()     // l'anteprima porta l'obiettivo sul nuovo fuoco
@@ -1706,22 +1705,22 @@ class MainActivity : Activity() {
         val step = seqStep
         val uri = try { saveJpeg(bytes, if (step >= 2) "_$step" else "") } catch (e: Exception) { null }
         val th = if (step <= 1) makeThumb(bytes, ori) else null    // miniatura e «Apri» restano sulla foto nitida
-        vShot = if (uri == null) "salvataggio fallito" else if (step == 0) "foto salvata" else "bokeh: foto $step/3 salvata"
+        vShot = if (uri == null) "salvataggio fallito" else if (step == 0) "foto salvata" else "bokeh: foto $step/2 salvata"
         if (step != 0 && uri != null) seqUris.add(uri)
-        if (step in 1..2 && uri != null) {
+        if (step == 1 && uri != null) {
             if (step == 1) runOnUiThread { lastUri = uri; if (th != null) thumbV.setImageBitmap(th) }
             nextBokehShot(step + 1)
             return
         }
         val stamp = seqStamp
-        val job: List<Uri>? = if (step == 3 && uri != null) ArrayList(seqUris) else null
+        val job: List<Uri>? = if (step == 2 && uri != null) ArrayList(seqUris) else null
         if (step != 0) endBokehSeq()
         if (job != null) enqueueBokeh(job, stamp, ori)
         runOnUiThread {
             busy = false
             if (uri == null) toast("Salvataggio non riuscito") else {
                 if (step <= 1) { lastUri = uri; if (th != null) thumbV.setImageBitmap(th) }
-                promptTxt.text = if (step == 3) "Bokeh in elaborazione…" else "Foto salvata"
+                promptTxt.text = if (step == 2) "Bokeh in elaborazione…" else "Foto salvata"
                 promptV.visibility = View.VISIBLE
                 ui.removeCallbacks(hidePrompt)
                 ui.postDelayed(hidePrompt, 7000)
@@ -1746,7 +1745,7 @@ class MainActivity : Activity() {
         busyV.invalidate()
     }
 
-    /** Elabora le tre foto già salvate e salva il risultato (_bokeh) nella stessa cartella. Si può continuare a scattare. */
+    /** Elabora le due foto già salvate e salva il risultato (_bokeh) nella stessa cartella. Si può continuare a scattare. */
     private fun enqueueBokeh(uris: List<Uri>, stamp: String, ori: Int) {
         bokehPending.incrementAndGet()
         ui.post { updateBokehBusy() }
@@ -1757,7 +1756,7 @@ class MainActivity : Activity() {
             try {
                 if (!OpenCVLoader.initLocal()) throw IllegalStateException("OpenCV non si carica")
                 val jpegs = uris.map { u -> contentResolver.openInputStream(u)!!.use { it.readBytes() } }
-                val out = BokehDue.process(listOf(jpegs[0], jpegs[2]), ori)   // nitida + fuoco al minimo; l'intermedia non serve
+                val out = BokehDue.process(jpegs, ori)   // jpegs[0] = nitida, jpegs[1] = al minimo del fuoco
                 res = saveJpeg(out, "_bokeh", stamp)
                 th = makeThumb(out, 0)    // il risultato è già raddrizzato
             } catch (e: Throwable) {
@@ -1789,7 +1788,7 @@ class MainActivity : Activity() {
         null
     }
 
-    /** Le tre foto del bokeh hanno lo stesso nome più _2 e _3: in ordine alfabetico sono nitida, intermedia, vicina. */
+    /** Le due foto del bokeh hanno lo stesso nome, la seconda con _2: in ordine alfabetico sono nitida e al minimo del fuoco. */
     private fun saveJpeg(bytes: ByteArray, suffix: String = "", stampIn: String? = null): Uri? {
         val stamp = stampIn ?: if (seqStep != 0 && seqStamp.isNotEmpty()) seqStamp
             else SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

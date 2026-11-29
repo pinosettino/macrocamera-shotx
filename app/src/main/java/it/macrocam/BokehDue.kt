@@ -1,11 +1,19 @@
 package it.macrocam
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
+import org.opencv.core.TermCriteria
 import org.opencv.imgproc.Imgproc
+import org.opencv.video.Video
+import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -30,6 +38,7 @@ object BokehDue {
     private val LATI = intArrayOf(2400, 1600, 1200)      // lato lungo di lavoro; se manca memoria si riprova più piccolo
     private val F32 = CvType.CV_32F
     private val ZERO = Size(0.0, 0.0)
+    private val ANCHOR = Point(-1.0, -1.0)
 
     /** jpegs[0] = foto nitida, jpegs[1] = foto al minimo del fuoco. Restituisce il JPEG già raddrizzato. */
     fun process(jpegs: List<ByteArray>, ori: Int): ByteArray {
@@ -48,16 +57,16 @@ object BokehDue {
     }
 
     private fun run(sharpJ: ByteArray, blurJ: ByteArray, ori: Int, side: Int): ByteArray {
-        val a0 = BokehProcessor.decode(sharpJ, side)
-        val b = BokehProcessor.fit(BokehProcessor.decode(blurJ, side), a0)
+        val a0 = decode(sharpJ, side)
+        val b = fit(decode(blurJ, side), a0)
         // la nitida (più piccola) viene portata sul riferimento della sfocata (più grande): niente bordi vuoti
-        val al = BokehProcessor.align(b, a0, null, 6.0, null)
+        val al = align(b, a0, null, 6.0, null)
         if (al.img !== a0) a0.release()
         val a = al.img
         val valid = al.valid
         val alpha = alphaFuoco(a, valid)
         val out = componi(a, b, alpha)
-        val bytes = BokehProcessor.encode(out, valid, ori)
+        val bytes = encode(out, valid, ori)
         for (m in listOf(alpha, a, b, valid, out)) m.release()
         return bytes
     }
@@ -115,7 +124,7 @@ object BokehDue {
         val h = a.rows()
         val w = a.cols()
         val sc = min(LAVORO.toDouble() / max(w, h), 1.0)
-        val g0 = BokehProcessor.gray(a)
+        val g0 = gray(a)
         val g = Mat()
         Imgproc.resize(g0, g, ZERO, sc, sc, Imgproc.INTER_AREA)
         g0.release()
@@ -173,8 +182,8 @@ object BokehDue {
 
         // propagazione lungo i bordi dell'immagine: ogni oggetto prende un valore coerente
         val rad = max(4, (0.03 * max(g.cols(), g.rows())).toInt())
-        val numG = BokehProcessor.guided(g, sigW, rad, 2e-3)
-        val d2 = BokehProcessor.guided(g, wf, rad, 2e-3)
+        val numG = guided(g, sigW, rad, 2e-3)
+        val d2 = guided(g, wf, rad, 2e-3)
         val d2c = Mat()
         Core.max(d2, Scalar(0.2), d2c)
         val s = Mat()
@@ -188,7 +197,7 @@ object BokehDue {
         val hi = tau * 1.4
         val x = Mat()
         s.convertTo(x, F32, -1.0 / (hi - lo), hi / (hi - lo))
-        BokehProcessor.smooth(x)
+        smooth(x)
 
         // via le isole piccole
         val bin = Mat()
@@ -206,7 +215,7 @@ object BokehDue {
         val full = Mat()
         Imgproc.resize(x, full, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
         Imgproc.GaussianBlur(full, full, ZERO, 1.5)
-        BokehProcessor.clip01(full)
+        clip01(full)
         Core.multiply(full, valid, full)
 
         for (m in listOf(g, ma, mb, dil, p1, p2, pf, mbc, r, r2, num, den, sig, wgt, sw, denC, sigS, aff8, wf, sigW,
@@ -219,8 +228,8 @@ object BokehDue {
     // ------------------------------------------------------------------
     /** Sigma (a risoluzione ridotta) della gaussiana che trasforma la nitida nella sfocata dove alpha ~ 0. */
     private fun stimaBlurSfondo(a: Mat, b: Mat, aS: Mat, szS: Size): Double {
-        val ga0 = BokehProcessor.gray(a)
-        val gb0 = BokehProcessor.gray(b)
+        val ga0 = gray(a)
+        val gb0 = gray(b)
         val ga = Mat()
         val gb = Mat()
         Imgproc.resize(ga0, ga, szS, 0.0, 0.0, Imgproc.INTER_AREA)
@@ -271,7 +280,7 @@ object BokehDue {
         val ringS = Mat()
         Imgproc.GaussianBlur(aS, ringS, ZERO, 2.5 * sbS)
         ringS.convertTo(ringS, F32, 2.0, 0.0)
-        BokehProcessor.clip01(ringS)
+        clip01(ringS)
         val ring = Mat()
         Imgproc.resize(ringS, ring, szF, 0.0, 0.0, Imgproc.INTER_LINEAR)
         val invR = Mat()
@@ -306,7 +315,7 @@ object BokehDue {
             Imgproc.resize(gn, gain, szF, 0.0, 0.0, Imgproc.INTER_LINEAR)
             val fc = Mat()
             Core.multiply(ca[c], gain, fc)
-            BokehProcessor.clip01(fc)
+            clip01(fc)
 
             // sfondo sintetico: nitida sfocata calcolata solo sui pixel di sfondo
             val fcS = Mat()
@@ -331,7 +340,7 @@ object BokehDue {
             Core.multiply(t1, invA, t1)
             Core.multiply(fc, alpha, t2)
             Core.add(t1, t2, t1)
-            BokehProcessor.clip01(t1)
+            clip01(t1)
             outCh.add(t1)
             for (m in listOf(fS, sS, gn, gain, fc, fcS, bs, t2)) m.release()
         }
@@ -342,5 +351,228 @@ object BokehDue {
         for (m in cb) m.release()
         for (m in listOf(aS, wbg, denS, ringS, ring, invR, invA, z)) m.release()
         return out
+    }
+
+    // ------------------------------------------------------------------
+    // Utilità (copiate da Bokeh.kt, che non serve più)
+    // ------------------------------------------------------------------
+    private class Aligned(val img: Mat, val valid: Mat)
+
+    // ------------------------------------------------------------------
+    // Lettura
+    // ------------------------------------------------------------------
+    /** JPEG -> RGB float 0..1, lato lungo al massimo 'side'. L'EXIF non viene applicato (le tre foto hanno lo stesso). */
+    private fun decode(bytes: ByteArray, side: Int): Mat {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+        var ss = 1
+        while (max(o.outWidth, o.outHeight) / (ss * 2) >= side) ss *= 2
+        val o2 = BitmapFactory.Options().apply {
+            inSampleSize = ss
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bm = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2)
+            ?: throw IllegalStateException("immagine illeggibile")
+        val rgba = Mat()
+        Utils.bitmapToMat(bm, rgba)
+        bm.recycle()
+        val rgb = Mat()
+        Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+        rgba.release()
+        val m = max(rgb.cols(), rgb.rows())
+        val sized = Mat()
+        if (m > side) {
+            val s = side.toDouble() / m
+            Imgproc.resize(rgb, sized, ZERO, s, s, Imgproc.INTER_AREA)
+            rgb.release()
+        } else rgb.copyTo(sized)
+        val f = Mat()
+        sized.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0)
+        sized.release()
+        return f
+    }
+
+    private fun fit(m: Mat, ref: Mat): Mat {
+        if (m.cols() == ref.cols() && m.rows() == ref.rows()) return m
+        val o = Mat()
+        Imgproc.resize(m, o, Size(ref.cols().toDouble(), ref.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        m.release()
+        return o
+    }
+
+    // ------------------------------------------------------------------
+    // Utilità
+    // ------------------------------------------------------------------
+    private fun gray(rgb: Mat): Mat {
+        val g = Mat()
+        Imgproc.cvtColor(rgb, g, Imgproc.COLOR_RGB2GRAY)
+        return g
+    }
+
+    private fun clip01(m: Mat) {
+        Core.max(m, Scalar(0.0), m)
+        Core.min(m, Scalar(1.0), m)
+    }
+
+    /** 3x² - 2x³ sul valore già compreso in 0..1 (dopo il clip). */
+    private fun smooth(x: Mat) {
+        clip01(x)
+        val t = Mat()
+        x.convertTo(t, F32, -2.0, 3.0)
+        val x2 = Mat()
+        Core.multiply(x, x, x2)
+        Core.multiply(x2, t, x)
+        t.release()
+        x2.release()
+    }
+
+    private fun box(src: Mat, r: Int): Mat {
+        val d = Mat()
+        val k = (2 * r + 1).toDouble()
+        Imgproc.boxFilter(src, d, -1, Size(k, k), ANCHOR, true, Core.BORDER_REFLECT)
+        return d
+    }
+
+    /** Guided filter (He et al.), guida a un canale. */
+    private fun guided(guide: Mat, p: Mat, r: Int, eps: Double): Mat {
+        val mI = box(guide, r)
+        val mp = box(p, r)
+        val tmp = Mat()
+        val ip = Mat()
+        Core.multiply(guide, p, ip)
+        val cov = box(ip, r)
+        Core.multiply(mI, mp, tmp)
+        Core.subtract(cov, tmp, cov)
+        val ii = Mat()
+        Core.multiply(guide, guide, ii)
+        val vr = box(ii, r)
+        Core.multiply(mI, mI, tmp)
+        Core.subtract(vr, tmp, vr)
+        Core.add(vr, Scalar(eps), vr)
+        val a = Mat()
+        Core.divide(cov, vr, a)
+        val b = Mat()
+        Core.multiply(a, mI, tmp)
+        Core.subtract(mp, tmp, b)
+        val ma = box(a, r)
+        val mb = box(b, r)
+        Core.multiply(ma, guide, ma)
+        Core.add(ma, mb, ma)
+        for (m in listOf(mI, mp, tmp, ip, cov, ii, vr, a, b, mb)) m.release()
+        return ma
+    }
+
+    // ------------------------------------------------------------------
+    // Allineamento
+    // ------------------------------------------------------------------
+    /** ECC affine su immagini ridotte; con 'mask' (1 = zona da usare) allinea solo su quella. */
+    private fun align(ref: Mat, img: Mat, mask: Mat?, sigma: Double, validIn: Mat?): Aligned {
+        val h = ref.rows()
+        val w = ref.cols()
+        val fullSize = Size(w.toDouble(), h.toDouble())
+        val s = min(800.0 / max(w, h), 1.0)
+        val ga = gray(ref)
+        val gb = gray(img)
+        val a = Mat()
+        val b = Mat()
+        Imgproc.resize(ga, a, ZERO, s, s, Imgproc.INTER_AREA)
+        Imgproc.resize(gb, b, ZERO, s, s, Imgproc.INTER_AREA)
+        ga.release()
+        gb.release()
+        Imgproc.GaussianBlur(a, a, ZERO, sigma)
+        Imgproc.GaussianBlur(b, b, ZERO, sigma)
+        val mk = Mat()
+        if (mask != null) {
+            val ms = Mat()
+            Imgproc.resize(mask, ms, Size(a.cols().toDouble(), a.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            val bin = Mat()
+            Imgproc.threshold(ms, bin, 0.5, 255.0, Imgproc.THRESH_BINARY)
+            bin.convertTo(mk, CvType.CV_8U)
+            ms.release()
+            bin.release()
+        }
+        val base = validIn ?: Mat.ones(h, w, F32)
+        return try {
+            val warp = Mat.eye(2, 3, F32)
+            val crit = TermCriteria(TermCriteria.EPS + TermCriteria.COUNT, 300, 1e-7)
+            Video.findTransformECC(a, b, warp, Video.MOTION_AFFINE, crit, mk, 5)
+            val v = FloatArray(6)
+            warp.get(0, 0, v)
+            v[2] = (v[2] / s).toFloat()
+            v[5] = (v[5] / s).toFloat()
+            warp.put(0, 0, v)
+            val flags = Imgproc.INTER_LINEAR or Imgproc.WARP_INVERSE_MAP
+            val out = Mat()
+            Imgproc.warpAffine(img, out, warp, fullSize, flags, Core.BORDER_REPLICATE)
+            val valid = Mat()
+            Imgproc.warpAffine(base, valid, warp, fullSize, flags, Core.BORDER_CONSTANT, Scalar(0.0))
+            val vb = Mat()
+            Imgproc.threshold(valid, vb, 0.999, 1.0, Imgproc.THRESH_BINARY)
+            Imgproc.erode(vb, vb, Mat.ones(9, 9, CvType.CV_8U))
+            valid.release()
+            Aligned(out, vb)
+        } catch (e: Exception) {
+            Aligned(img, base)      // allineamento non riuscito: si usa l'immagine com'è
+        } finally {
+            a.release()
+            b.release()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Uscita
+    // ------------------------------------------------------------------
+    /** Ritaglia alla zona presente in tutte e tre le foto, raddrizza e comprime in JPEG. */
+    private fun encode(out: Mat, valid: Mat, ori: Int): ByteArray {
+        val w = out.cols()
+        val h = out.rows()
+        val ok32 = Mat()
+        Imgproc.threshold(valid, ok32, 0.5, 255.0, Imgproc.THRESH_BINARY)
+        val ok8 = Mat()
+        ok32.convertTo(ok8, CvType.CV_8U)
+        val ok = ByteArray(w * h)
+        ok8.get(0, 0, ok)
+        ok32.release(); ok8.release()
+
+        // si restringono i lati finché i bordi del rettangolo sono tutti validi (la zona valida è convessa)
+        var t = 0
+        var bt = h
+        var l = 0
+        var r = w
+        val step = 4
+        while ((bt - t) > h / 2 && (r - l) > w / 2) {
+            var cT = 0; var cB = 0; var cL = 0; var cR = 0
+            for (x in l until r) for (k in 0 until step) {
+                if (ok[(t + k) * w + x].toInt() == 0) cT++
+                if (ok[(bt - 1 - k) * w + x].toInt() == 0) cB++
+            }
+            for (y in t until bt) for (k in 0 until step) {
+                if (ok[y * w + l + k].toInt() == 0) cL++
+                if (ok[y * w + r - 1 - k].toInt() == 0) cR++
+            }
+            val mx = max(max(cT, cB), max(cL, cR))
+            if (mx == 0) break
+            when (mx) {
+                cT -> t += step
+                cB -> bt -= step
+                cL -> l += step
+                else -> r -= step
+            }
+        }
+
+        val roi = out.submat(t, bt, l, r)
+        val u8 = Mat()
+        roi.convertTo(u8, CvType.CV_8U, 255.0)
+        val rgba = Mat()
+        Imgproc.cvtColor(u8, rgba, Imgproc.COLOR_RGB2RGBA)
+        val bm = Bitmap.createBitmap(rgba.cols(), rgba.rows(), Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(rgba, bm)
+        u8.release(); rgba.release()
+        val fin = if (ori % 360 != 0)
+            Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, Matrix().apply { postRotate(ori.toFloat()) }, true)
+        else bm
+        val bos = ByteArrayOutputStream(1 shl 20)
+        fin.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+        return bos.toByteArray()
     }
 }
