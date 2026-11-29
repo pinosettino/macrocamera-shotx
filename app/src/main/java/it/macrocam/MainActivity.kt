@@ -927,7 +927,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF1C1C1E.toInt())
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(v: View, o: Outline) { o.setRoundRect(2, 2, v.width, v.height, dpf(6)) }
+                override fun getOutline(v: View, 2: Outline) { o.setRoundRect(0, 0, v.width, v.height, dpf(6)) }
             }
         }
         val frame = FrameLayout(this).apply {
