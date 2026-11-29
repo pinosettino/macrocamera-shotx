@@ -919,6 +919,8 @@ class MainActivity : Activity() {
         val pile = FrameLayout(this)
         val back = View(this).apply {
             rotation = -9f
+            translationX = dpf(2)
+            translationY = -dpf(2)
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(0xFF0B0B0B.toInt()); setStroke(dp(2), Color.WHITE) }
         }
         pile.addView(back, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.BOTTOM or Gravity.START))
@@ -927,7 +929,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF1C1C1E.toInt())
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(v: View, o: Outline) { o.setRoundRect(-2, -2, v.width, v.height, dpf(6)) }
+                override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dpf(6)) }
             }
         }
         val frame = FrameLayout(this).apply {
