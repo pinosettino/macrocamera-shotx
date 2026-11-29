@@ -903,7 +903,7 @@ class MainActivity : Activity() {
             setOnClickListener { lastUri?.let { u -> openPhoto(u) }; promptV.visibility = View.GONE }
         })
         promptV.addView(TextView(this).apply {
-            text = "?"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+            text = "✕"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
             setOnClickListener { promptV.visibility = View.GONE }
         }, LinearLayout.LayoutParams(dp(40), dp(40)))
         stage.addView(promptV, FrameLayout.LayoutParams(WC, WC, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(12) })
@@ -927,7 +927,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF1C1C1E.toInt())
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(v: View, 0: Outline) { o.setRoundRect(0, 0, v.width, v.height, dpf(6)) }
+                override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dpf(6)) }
             }
         }
         val frame = FrameLayout(this).apply {
@@ -1216,7 +1216,7 @@ class MainActivity : Activity() {
         val got = if (gotFocusD > 0f) 100f / gotFocusD else 0f
         val lim = focusD > minFocus * 1.02f && gotFocusD < focusD * 0.97f
         return "Fuoco: richiesto " + String.format(Locale.US, "%.1f", req) + " cm · applicato " +
-            String.format(Locale.US, "%.1f", got) + " cm" + (if (lim) "  ? limitato dal telefono" else "")
+            String.format(Locale.US, "%.1f", got) + " cm" + (if (lim) "  ← limitato dal telefono" else "")
     }
 
     private var zoomHint = false
@@ -1855,7 +1855,7 @@ class MainActivity : Activity() {
         val sb = StringBuilder(focusLine()).append("\n").append(zoomLine())
         if (vmode == 2) {
             val lvl = ((nLevel / max(1f, nThr)) * 10f).roundToInt().coerceIn(0, 10)
-            sb.append("\nRumore: ").append("¦".repeat(lvl)).append("¦".repeat(10 - lvl)).append("  (pieno = scatta)")
+            sb.append("\nRumore: ").append("█".repeat(lvl)).append("░".repeat(10 - lvl)).append("  (pieno = scatta)")
             sb.append("\nSoglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append(" · scatti ").append(nHits)
         }
         t.text = sb.toString()
