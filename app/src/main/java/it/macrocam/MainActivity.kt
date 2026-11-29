@@ -919,8 +919,8 @@ class MainActivity : Activity() {
         val pile = FrameLayout(this)
         val back = View(this).apply {
             rotation = -9f
-            translationX = 4f     // 2 px verso destra
-            translationY = -4f    // 2 px verso l'alto (Y negativa = su)
+            translationX = dpf(1.5f)     // 1.5 dp verso destra
+            translationY = -dpf(1.5f)    // 1.5 dp verso l'alto (Y negativa = su)
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(0xFF0B0B0B.toInt()); setStroke(dp(2), Color.WHITE) }
         }
         pile.addView(back, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.BOTTOM or Gravity.START))
