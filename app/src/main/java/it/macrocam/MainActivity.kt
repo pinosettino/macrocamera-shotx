@@ -1757,7 +1757,7 @@ class MainActivity : Activity() {
             try {
                 if (!OpenCVLoader.initLocal()) throw IllegalStateException("OpenCV non si carica")
                 val jpegs = uris.map { u -> contentResolver.openInputStream(u)!!.use { it.readBytes() } }
-                val out = BokehProcessor.process(jpegs, ori)
+                val out = BokehDue.process(listOf(jpegs[0], jpegs[2]), ori)   // nitida + fuoco al minimo; l'intermedia non serve
                 res = saveJpeg(out, "_bokeh", stamp)
                 th = makeThumb(out, 0)    // il risultato è già raddrizzato
             } catch (e: Throwable) {

@@ -44,7 +44,7 @@ object BokehProcessor {
     private val ZERO = Size(0.0, 0.0)
     private val ANCHOR = Point(-1.0, -1.0)
 
-    private class Aligned(val img: Mat, val valid: Mat)
+    internal class Aligned(val img: Mat, val valid: Mat)
 
     /** Restituisce il JPEG del risultato, già raddrizzato (ori = gradi orari dell'orientamento di scatto). */
     fun process(jpegs: List<ByteArray>, ori: Int): ByteArray {
@@ -91,7 +91,7 @@ object BokehProcessor {
     // Lettura
     // ------------------------------------------------------------------
     /** JPEG -> RGB float 0..1, lato lungo al massimo 'side'. L'EXIF non viene applicato (le tre foto hanno lo stesso). */
-    private fun decode(bytes: ByteArray, side: Int): Mat {
+    internal fun decode(bytes: ByteArray, side: Int): Mat {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
         var ss = 1
@@ -121,7 +121,7 @@ object BokehProcessor {
         return f
     }
 
-    private fun fit(m: Mat, ref: Mat): Mat {
+    internal fun fit(m: Mat, ref: Mat): Mat {
         if (m.cols() == ref.cols() && m.rows() == ref.rows()) return m
         val o = Mat()
         Imgproc.resize(m, o, Size(ref.cols().toDouble(), ref.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
@@ -132,7 +132,7 @@ object BokehProcessor {
     // ------------------------------------------------------------------
     // Utilità
     // ------------------------------------------------------------------
-    private fun gray(rgb: Mat): Mat {
+    internal fun gray(rgb: Mat): Mat {
         val g = Mat()
         Imgproc.cvtColor(rgb, g, Imgproc.COLOR_RGB2GRAY)
         return g
@@ -144,13 +144,13 @@ object BokehProcessor {
         return o
     }
 
-    private fun clip01(m: Mat) {
+    internal fun clip01(m: Mat) {
         Core.max(m, Scalar(0.0), m)
         Core.min(m, Scalar(1.0), m)
     }
 
     /** 3x² - 2x³ sul valore già compreso in 0..1 (dopo il clip). */
-    private fun smooth(x: Mat) {
+    internal fun smooth(x: Mat) {
         clip01(x)
         val t = Mat()
         x.convertTo(t, F32, -2.0, 3.0)
@@ -195,7 +195,7 @@ object BokehProcessor {
     }
 
     /** Guided filter (He et al.), guida a un canale. */
-    private fun guided(guide: Mat, p: Mat, r: Int, eps: Double): Mat {
+    internal fun guided(guide: Mat, p: Mat, r: Int, eps: Double): Mat {
         val mI = box(guide, r)
         val mp = box(p, r)
         val tmp = Mat()
@@ -227,7 +227,7 @@ object BokehProcessor {
     // Allineamento
     // ------------------------------------------------------------------
     /** ECC affine su immagini ridotte; con 'mask' (1 = zona da usare) allinea solo su quella. */
-    private fun align(ref: Mat, img: Mat, mask: Mat?, sigma: Double, validIn: Mat?): Aligned {
+    internal fun align(ref: Mat, img: Mat, mask: Mat?, sigma: Double, validIn: Mat?): Aligned {
         val h = ref.rows()
         val w = ref.cols()
         val fullSize = Size(w.toDouble(), h.toDouble())
@@ -537,7 +537,7 @@ object BokehProcessor {
     // Uscita
     // ------------------------------------------------------------------
     /** Ritaglia alla zona presente in tutte e tre le foto, raddrizza e comprime in JPEG. */
-    private fun encode(out: Mat, valid: Mat, ori: Int): ByteArray {
+    internal fun encode(out: Mat, valid: Mat, ori: Int): ByteArray {
         val w = out.cols()
         val h = out.rows()
         val ok32 = Mat()
