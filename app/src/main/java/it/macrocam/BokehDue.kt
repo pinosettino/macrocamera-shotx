@@ -31,8 +31,8 @@ import kotlin.math.roundToInt
  * Va chiamato fuori dal thread dell'interfaccia, dopo OpenCVLoader.initLocal().
  */
 object BokehDue {
-    /** Tolleranza sulla sfocatura: più alta = più cose restano nitide. 1.0 è il valore di partenza. */
-    @Volatile var tau = 1.0
+    /** Tolleranza sulla sfocatura: più alta = più cose restano nitide. 1.4 è il valore di partenza (macro, soggetto singolo). */
+    @Volatile var tau = 1.4
 
     private const val LAVORO = 1000                      // lato lungo per misurare la nitidezza
     private val LATI = intArrayOf(2400, 1600, 1200)      // lato lungo di lavoro; se manca memoria si riprova più piccolo
@@ -216,6 +216,12 @@ object BokehDue {
         Imgproc.resize(x, full, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
         Imgproc.GaussianBlur(full, full, ZERO, 1.5)
         clip01(full)
+        // contorno più secco: l'opacità graduale serve dentro gli oggetti, ma al bordo di un soggetto a fuoco
+        // deve passare da 1 a 0 in pochi pixel. Curva ripida tra 0.25 e 0.75, poi un filo di sfumatura.
+        full.convertTo(full, F32, 1.0 / 0.5, -0.25 / 0.5)
+        smooth(full)
+        Imgproc.GaussianBlur(full, full, ZERO, 1.5)
+        clip01(full)
         Core.multiply(full, valid, full)
 
         for (m in listOf(g, ma, mb, dil, p1, p2, pf, mbc, r, r2, num, den, sig, wgt, sw, denC, sigS, aff8, wf, sigW,
@@ -272,15 +278,23 @@ object BokehDue {
         val sbS = stimaBlurSfondo(a, b, aS, szS)
 
         // pesi dello sfondo e fascia di transizione (a risoluzione ridotta: sono sfocature larghe)
+        val rEx = max(2, Math.round(sbS).toInt())
+        val aDil = Mat()
+        Imgproc.dilate(aS, aDil, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size((2 * rEx + 1).toDouble(), (2 * rEx + 1).toDouble())))
         val wbg = Mat()
-        aS.convertTo(wbg, F32, -1.0, 1.0)
+        aDil.convertTo(wbg, F32, -1.0, 1.0)
+        val denRaw = Mat()
+        Imgproc.GaussianBlur(wbg, denRaw, ZERO, sbS)
         val denS = Mat()
-        Imgproc.GaussianBlur(wbg, denS, ZERO, sbS)
-        Core.max(denS, Scalar(1e-3), denS)
+        Core.max(denRaw, Scalar(1e-3), denS)
+        val conf = Mat()                                  // dove manca sfondo da cui attingere, resta lo sfondo reale
+        denRaw.convertTo(conf, F32, 1.0 / 0.05, 0.0)
+        clip01(conf)
         val ringS = Mat()
         Imgproc.GaussianBlur(aS, ringS, ZERO, 2.5 * sbS)
         ringS.convertTo(ringS, F32, 2.0, 0.0)
         clip01(ringS)
+        Core.multiply(ringS, conf, ringS)
         val ring = Mat()
         Imgproc.resize(ringS, ring, szF, 0.0, 0.0, Imgproc.INTER_LINEAR)
         val invR = Mat()
@@ -349,7 +363,7 @@ object BokehDue {
         for (m in outCh) m.release()
         for (m in ca) m.release()
         for (m in cb) m.release()
-        for (m in listOf(aS, wbg, denS, ringS, ring, invR, invA, z)) m.release()
+        for (m in listOf(aS, aDil, wbg, denRaw, denS, conf, ringS, ring, invR, invA, z)) m.release()
         return out
     }
 
