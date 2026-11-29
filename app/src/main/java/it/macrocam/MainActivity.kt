@@ -808,7 +808,7 @@ class MainActivity : Activity() {
         wb = HSlider(this)
         wb.onChange = { f -> onWb(f) }
         wrow.addView(wb, LinearLayout.LayoutParams(0, dp(40), 1f))
-        tvLock = chip("BLOCKED").apply { setOnClickListener { toggleWbLock() } }
+        tvLock = chip("BLOCCATO").apply { setOnClickListener { toggleWbLock() } }
         tvBokeh = chip("BOKEH").apply { visibility = View.GONE; setOnClickListener { toggleBokeh() } }
         topChips.add(tvLock)
         topChips.add(tvBokeh)
@@ -927,7 +927,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF1C1C1E.toInt())
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dpf(6)) }
+                override fun getOutline(v: View, o: Outline) { o.setRoundRect(2, 2, v.width, v.height, dpf(6)) }
             }
         }
         val frame = FrameLayout(this).apply {
