@@ -76,6 +76,7 @@ import java.util.ArrayList
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -542,6 +543,7 @@ class MainActivity : Activity() {
     private var flashOk = false       // il telefono ha il LED
     @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
+    @Volatile private var flashCut = -1f       // EV tolti durante lo scatto con flash: -1 = automatico (in base alla distanza), 0..3 = fisso
     @Volatile private var flashTorch = false   // durante uno scatto con flash: LED acceso in modalità torcia
 
     private lateinit var promptTxt: TextView
@@ -638,6 +640,7 @@ class MainActivity : Activity() {
         vmode = prefs.getInt("vmode", 0)
         coverFit = prefs.getInt("fit", 1) == 1
         flashOn = prefs.getBoolean("flash", false)
+        flashCut = prefs.getInt("flashcut", -1).toFloat()
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
@@ -1214,8 +1217,18 @@ class MainActivity : Activity() {
         update()
     }
 
+    /**
+     * Quanto scurire lo scatto con flash. In automatico segue la distanza di fuoco: la luce del LED cresce
+     * con 1/d², quindi dai 30 cm in giù si toglie 2·log2(30 cm / distanza) EV (al massimo 4).
+     */
+    private fun flashCutNow(): Float {
+        if (flashCut >= 0f) return flashCut
+        val d = if (manualFocus && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 3f   // diottrie
+        return (2f * ln(0.3f * d) / ln(2f)).coerceIn(0f, 4f)
+    }
+
     private fun curTimeNs(): Long {
-        val t = (t0 * 2.0.pow(exEv.toDouble())).toLong()
+        val t = (t0 * 2.0.pow((exEv - (if (flashTorch) flashCutNow() else 0f)).toDouble())).toLong()
         return if (expMax > expMin) t.coerceIn(expMin, expMax) else t
     }
 
@@ -1477,7 +1490,8 @@ class MainActivity : Activity() {
         }
         if (isoVal == 0) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            val idx = if (aeStep > 0f) (exEv / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
+            val ev = exEv - (if (flashTorch) flashCutNow() else 0f)
+            val idx = if (aeStep > 0f) (ev / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
             if (exLock && aeLockOk) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
         } else {
@@ -1898,6 +1912,21 @@ class MainActivity : Activity() {
             box.addView(row(mb(0), mb(1), mb(2)))
             box.addView(TextView(this).apply {
                 text = "Alcuni telefoni (es. Galaxy S9) vanno oltre il valore dichiarato, altri lo limitano: controlla la riga «Fuoco»."
+                setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
+            })
+        }
+
+        if (flashOk) {
+            box.addView(label("FLASH: RIDUZIONE DELL'ESPOSIZIONE"))
+            fun fb(v: Int) = btn(if (v < 0) "Auto (distanza)" else if (v == 0) "Nessuna" else "−$v EV", flashCut.toInt() == v) {
+                flashCut = v.toFloat()
+                prefs.edit().putInt("flashcut", v).apply()
+                fillSettings(box)
+            }
+            box.addView(row(fb(-1), fb(0)))
+            box.addView(row(fb(1), fb(2), fb(3)))
+            box.addView(TextView(this).apply {
+                text = "Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV). Gli altri valori sono fissi. Vale solo per lo scatto con flash, non per la lampada. In esposizione automatica il telefono può limitare la riduzione (di solito a −2 EV)."
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
             })
         }
