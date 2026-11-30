@@ -75,8 +75,6 @@ import java.text.SimpleDateFormat
 import java.util.ArrayList
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
-import org.opencv.android.OpenCVLoader
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -88,9 +86,7 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val BUILD_TAG = "build 23 · nuovi valori predefiniti"
-private const val BOKEH_GAP_D = 2f          // sotto questa distanza (in diottrie) tra fuoco scelto e minimo il bokeh non serve
-private const val BOKEH_SETTLE_MS = 400L   // attesa perché l'obiettivo raggiunga il nuovo fuoco
+private const val BUILD_TAG = "build 24 · lampada e flash"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -342,37 +338,6 @@ class GearView(c: Context) : View(c) {
     }
 }
 
-/** Arco che gira sulla miniatura mentre il bokeh è in elaborazione; con più sequenze in coda mostra il numero. */
-class BusyArc(c: Context) : View(c) {
-    var count = 0
-    private val d = c.resources.displayMetrics.density
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val r = RectF()
-
-    override fun onDraw(cv: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        p.style = Paint.Style.FILL
-        p.color = 0x99000000.toInt()
-        cv.drawRoundRect(0f, 0f, w, h, 6 * d, 6 * d, p)
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 3 * d
-        p.strokeCap = Paint.Cap.ROUND
-        p.color = Color.WHITE
-        val m = 12 * d
-        r.set(m, m, w - m, h - m)
-        val a = (SystemClock.uptimeMillis() % 900L) / 900f * 360f
-        cv.drawArc(r, a, 100f, false, p)
-        if (count > 1) {
-            p.style = Paint.Style.FILL
-            p.textSize = 13 * d
-            p.textAlign = Paint.Align.CENTER
-            cv.drawText(count.toString(), w / 2, h / 2 + p.textSize / 3, p)
-        }
-        postInvalidateOnAnimation()
-    }
-}
-
 class Shutter(c: Context) : View(c) {
     private var down = false
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -502,7 +467,8 @@ class MainActivity : Activity() {
     @Volatile private var expSeen = false
     private lateinit var tvMacro: TextView
     private lateinit var tvLock: TextView
-    private lateinit var tvBokeh: TextView
+    private lateinit var lampBtn: ImageView
+    private lateinit var flashBtn: ImageView
     private val isoBtns = ArrayList<TextView>()
     private val topChips = ArrayList<TextView>()
     private lateinit var hdrV: LinearLayout
@@ -572,19 +538,10 @@ class MainActivity : Activity() {
     private var wbLockBtn = false
     private var exLock = false        // esposizione bloccata (manopola verde)
     private var aeLockOk = false
-    private var bokehOn = false       // scelta dell'utente: BOKEH verde = attivo
-    private var bokehOk = false       // il telefono lo permette: non LEGACY e con fuoco manuale
-    private val bokehActive: Boolean get() = bokehOk && bokehOn
+    private var flashOk = false       // il telefono ha il LED
+    private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
+    private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
 
-    // ---- sequenza bokeh: l'utente scatta la nitida, l'app fa da sola la seconda, al minimo del fuoco ----
-    @Volatile private var seqStep = 0        // 0 = scatto normale; 1, 2 = foto della sequenza in corso
-    @Volatile private var seqLock = false    // durante la sequenza esposizione e bianco restano fissi
-    private var seqStamp = ""                // nome comune alle due foto
-    private var seqFocus0 = 0f               // fuoco scelto dall'utente (foto nitida)
-    private val seqUris = ArrayList<Uri>()   // le due foto salvate della sequenza
-    private val bokehPending = AtomicInteger(0)   // elaborazioni bokeh in corso o in coda
-    private var bokehH: Handler? = null
-    private lateinit var busyV: BusyArc
     private lateinit var promptTxt: TextView
 
     @Volatile private var baseG: RggbChannelVector? = null
@@ -669,7 +626,6 @@ class MainActivity : Activity() {
         // Build 23: nuovi valori predefiniti, applicati una sola volta anche se c'erano scelte già salvate
         if (!prefs.getBoolean("defaults23", false)) {
             prefs.edit()
-                .putBoolean("bokeh", false)   // bokeh spento
                 .putInt("minf", 2)            // distanza minima 0.55× (5.5 cm su un minimo dichiarato di 10 cm)
                 .putInt("fit", 1)             // anteprima adatta alla finestra
                 .putInt("vmode", 0)           // rumore vocale spento
@@ -679,7 +635,7 @@ class MainActivity : Activity() {
         minMul = MULS[prefs.getInt("minf", 2).coerceIn(0, MULS.size - 1)]
         vmode = prefs.getInt("vmode", 0)
         coverFit = prefs.getInt("fit", 1) == 1
-        bokehOn = prefs.getBoolean("bokeh", false)
+        flashOn = prefs.getBoolean("flash", false)
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
@@ -704,8 +660,8 @@ class MainActivity : Activity() {
         oriL.disable()
         ui.removeCallbacks(zoomOffR)
         if (exLock) { exLock = false; applyExLock() }
-        seqStep = 0
-        seqLock = false
+        lampOn = false
+        applyLampFlash()
         closeCamera()
         bgT?.quitSafely()
         bgT = null
@@ -809,11 +765,20 @@ class MainActivity : Activity() {
         wb.onChange = { f -> onWb(f) }
         wrow.addView(wb, LinearLayout.LayoutParams(0, dp(40), 1f))
         tvLock = chip("BLOCCATO").apply { setOnClickListener { toggleWbLock() } }
-        tvBokeh = chip("BOKEH").apply { visibility = View.GONE; setOnClickListener { toggleBokeh() } }
         topChips.add(tvLock)
-        topChips.add(tvBokeh)
         wrow.addView(tvLock, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(8) })
-        wrow.addView(tvBokeh, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(8) })
+        // lampada (LED fisso) e flash (LED allo scatto): icone gialle = attivo, bianche = spento
+        fun icon(desc: String, click: () -> Unit) = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            contentDescription = desc
+            visibility = View.GONE
+            setOnClickListener { click() }
+        }
+        lampBtn = icon("Lampada") { toggleLamp() }
+        flashBtn = icon("Flash") { toggleFlash() }
+        wrow.addView(lampBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(6) })
+        wrow.addView(flashBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(2) })
         wrowV = wrow
         root.addView(wrow, LinearLayout.LayoutParams(MP, WC))
 
@@ -939,8 +904,6 @@ class MainActivity : Activity() {
         }
         frame.addView(thumbV, FrameLayout.LayoutParams(MP, MP))
         pile.addView(frame, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.TOP or Gravity.END))
-        busyV = BusyArc(this).apply { visibility = View.GONE }
-        pile.addView(busyV, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.TOP or Gravity.END))
         val leftBox = FrameLayout(this)
         leftBox.addView(pile, FrameLayout.LayoutParams(dp(62), dp(62), Gravity.CENTER_VERTICAL or Gravity.START))
         bar.addView(leftBox, LinearLayout.LayoutParams(0, dp(80), 1f))
@@ -963,7 +926,7 @@ class MainActivity : Activity() {
         applySide()
         styleIso()
         updateWbUi()
-        applyBokeh()
+        applyLampFlash()
         setMacro(true)
         onExp(0.5f)
         onFocus(0f, false)
@@ -982,7 +945,7 @@ class MainActivity : Activity() {
         if (topChips.isNotEmpty()) topChips[0].visibility = vis      // etichetta «ISO:»
         wb.visibility = vis
         tvLock.visibility = vis
-        wrowV.visibility = if (!c || bokehOk) View.VISIBLE else View.GONE
+        wrowV.visibility = if (!c || flashOk) View.VISIBLE else View.GONE
         wrowV.gravity = if (c) Gravity.CENTER_VERTICAL or Gravity.END else Gravity.CENTER_VERTICAL
         compact = c
         tvIsoVal.visibility = if (c) View.VISIBLE else View.GONE
@@ -1160,7 +1123,6 @@ class MainActivity : Activity() {
         else cm.roundToInt().toString()
 
     private fun onFocus(f: Float, user: Boolean = true) {
-        if (seqStep != 0) return     // sequenza bokeh in corso: il fuoco lo muove l'app
         focusD = when {
             !manualFocus -> 0f
             else -> 1f + f * (effMin - 1f)
@@ -1318,17 +1280,31 @@ class MainActivity : Activity() {
         ex.invalidate()
     }
 
-    /** BOKEH: bianco = spento, verde = acceso. Il tasto compare solo sui telefoni che lo permettono. */
-    private fun toggleBokeh() {
-        if (!bokehOk) return
-        bokehOn = !bokehOn
-        prefs.edit().putBoolean("bokeh", bokehOn).apply()
-        applyBokeh()
+    /** Lampada: LED acceso fisso nell'anteprima (e nello scatto). */
+    private fun toggleLamp() {
+        if (!flashOk) return
+        lampOn = !lampOn
+        applyLampFlash()
+        update()
     }
 
-    private fun applyBokeh() {
-        tvBokeh.visibility = if (bokehOk) View.VISIBLE else View.GONE
-        tvBokeh.setTextColor(if (bokehActive) GREEN else Color.WHITE)
+    /** Flash: il LED parte solo allo scatto. Con la lampada accesa non serve, la luce c'è già. */
+    private fun toggleFlash() {
+        if (!flashOk) return
+        flashOn = !flashOn
+        prefs.edit().putBoolean("flash", flashOn).apply()
+        applyLampFlash()
+        if (flashOn && lampOn) toast("Lampada accesa: lo scatto usa già la sua luce")
+    }
+
+    private fun applyLampFlash() {
+        if (!::lampBtn.isInitialized) return
+        if (!flashOk) lampOn = false
+        val vis = if (flashOk) View.VISIBLE else View.GONE
+        lampBtn.visibility = vis
+        flashBtn.visibility = vis
+        lampBtn.setImageResource(if (lampOn) R.drawable.lamp_open else R.drawable.lamp_close)
+        flashBtn.setImageResource(if (flashOn) R.drawable.flash_open else R.drawable.flash_close)
     }
 
     // =====================================================================
@@ -1392,8 +1368,7 @@ class MainActivity : Activity() {
             aeIdxMin = it.lower; aeIdxMax = it.upper
             aeMin = it.lower * aeStep; aeMax = it.upper * aeStep
         }
-        val legacy = ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
-        bokehOk = !legacy && manualFocus     // sui LEGACY il bokeh non funzionerebbe: il tasto non compare
+        flashOk = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         val lvl = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
@@ -1405,13 +1380,13 @@ class MainActivity : Activity() {
             "Fotocamera principale ID $camId: Camera2 livello $lvl · ${jpeg.width}×${jpeg.height}\n" +
             "Fuoco manuale: " + (if (manualFocus) "sì, minimo dichiarato " + String.format(Locale.US, "%.1f", 100f / minFocus) + " cm" else if (afModeOk) "NO (uso autofocus a scatto singolo)" else "NO (resta autofocus)") + "\n" +
             "ISO manuale: " + (if (manualOk) "sì ($isoMin–$isoMax)" else "NO") + "  ·  bianco manuale: " + (if (wbOk) "sì" else "NO") + "\n" +
-            "Bokeh: " + (if (bokehOk) "disponibile" else if (legacy) "NO (livello LEGACY)" else "NO (senza fuoco manuale)")
+            "Flash/lampada: " + (if (flashOk) "disponibili" else "NO (il telefono non ha il LED)")
 
         runOnUiThread {
             tv.setAspect(prev.height, prev.width)
             reticle.setAspect(prev.height, prev.width)
             applyCompact()
-            applyBokeh()
+            applyLampFlash()
             wb.alpha = if (wbOk) 1f else 0.35f
             styleIso()
             sl.showDot = manualFocus || afModeOk
@@ -1501,7 +1476,7 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             val idx = if (aeStep > 0f) (exEv / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
-            if ((exLock || seqLock) && aeLockOk) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            if (exLock && aeLockOk) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
         } else {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
@@ -1520,8 +1495,9 @@ class MainActivity : Activity() {
         } else {
             usedManual = false
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-            if ((wbLockBtn || seqLock) && awbLockOk) b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            if (wbLockBtn && awbLockOk) b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
+        if (flashOk && lampOn) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
         if (zoom && macroOn) b.set(CaptureRequest.SCALER_CROP_REGION, cropFor(zoomF))
     }
 
@@ -1613,17 +1589,6 @@ class MainActivity : Activity() {
         vShot = "avviato"
         flashV.alpha = 0.7f
         flashV.animate().alpha(0f).setDuration(250).start()
-        if (bokehActive && macroOn && manualFocus) {
-            run {
-                seqStep = 1
-                seqFocus0 = focusD
-                seqUris.clear()
-                seqStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                seqLock = true
-                toast("Bokeh: foto singola")
-                update()      // porta nell'anteprima il blocco di esposizione e bianco
-            }
-        }
         if (afAssist && zoomed) {
             // con lo zoom attivo lo scatto è a campo intero e il driver rifocalizza: si scatta nelle stesse condizioni
             // in cui senza zoom la foto è nitida (fuori zoom, fuoco preso sul punto della finestra)
@@ -1632,30 +1597,11 @@ class MainActivity : Activity() {
             updateReticle()
             update()
         }
-        bg?.postDelayed({ focusThenFire() }, if (shotWasZoomed) 300L else if (seqStep == 1) 150L else 0L)
+        bg?.postDelayed({ focusThenFire() }, if (shotWasZoomed) 300L else 0L)
     }
 
     private fun waitLens(n: Int) {
         if (lensMoving && n < 10) bg?.postDelayed({ waitLens(n + 1) }, 80) else fire()
-    }
-
-    /**
-     * Sequenza bokeh, passo 2: fuoco al minimo. Esposizione e bianco restano quelli della prima foto.
-     */
-    private fun nextBokehShot(n: Int) {
-        focusD = effMin
-        seqStep = n
-        busySince = System.currentTimeMillis()
-        update()     // l'anteprima porta l'obiettivo sul nuovo fuoco
-        ui.postDelayed({ flashV.alpha = 0.5f; flashV.animate().alpha(0f).setDuration(200).start() }, BOKEH_SETTLE_MS)
-        bg?.postDelayed({ waitLens(0) }, BOKEH_SETTLE_MS)
-    }
-
-    /** Fine (o interruzione) della sequenza: sblocca esposizione/bianco e riporta il fuoco dove l'aveva messo l'utente. */
-    private fun endBokehSeq() {
-        seqStep = 0
-        seqLock = false
-        ui.post { onFocus(sl.f, false) }
     }
 
     private fun fire() {
@@ -1666,6 +1612,11 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
+            if (flashOk && flashOn && !lampOn) {
+                // flash allo scatto (con la lampada accesa il LED è già in modalità torcia)
+                if (isoVal == 0) b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
@@ -1676,7 +1627,6 @@ class MainActivity : Activity() {
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
                     busy = false
-                    if (seqStep != 0) endBokehSeq()
                     restoreZoom()
                     vShot = "scatto fallito"
                     toast("Scatto non riuscito")
@@ -1684,7 +1634,6 @@ class MainActivity : Activity() {
             }, bg)
         } catch (e: Exception) {
             busy = false
-            if (seqStep != 0) endBokehSeq()
             restoreZoom()
             vShot = "errore: ${e.message}"
             toast("Scatto: ${e.message}")
@@ -1702,74 +1651,18 @@ class MainActivity : Activity() {
     }
 
     private fun finishSave(bytes: ByteArray, ori: Int) {
-        val step = seqStep
-        val uri = try { saveJpeg(bytes, if (step >= 2) "_$step" else "") } catch (e: Exception) { null }
-        val th = if (step <= 1) makeThumb(bytes, ori) else null    // miniatura e «Apri» restano sulla foto nitida
-        vShot = if (uri == null) "salvataggio fallito" else if (step == 0) "foto salvata" else "bokeh: foto singola salvata"
-        if (step != 0 && uri != null) seqUris.add(uri)
-        val stamp = seqStamp
-        val job: List<Uri>? = if (step == 1 && uri != null) ArrayList(seqUris) else null
-        if (step != 0) endBokehSeq()
-        if (job != null) enqueueBokeh(job, stamp, ori)
+        val uri = try { saveJpeg(bytes) } catch (e: Exception) { null }
+        val th = makeThumb(bytes, ori)
+        vShot = if (uri == null) "salvataggio fallito" else "foto salvata"
         runOnUiThread {
             busy = false
             if (uri == null) toast("Salvataggio non riuscito") else {
-                if (step <= 1) { lastUri = uri; if (th != null) thumbV.setImageBitmap(th) }
-                promptTxt.text = if (step == 1 && job != null) "Bokeh in elaborazione…" else "Foto salvata"
+                lastUri = uri
+                if (th != null) thumbV.setImageBitmap(th)
+                promptTxt.text = "Foto salvata"
                 promptV.visibility = View.VISIBLE
                 ui.removeCallbacks(hidePrompt)
                 ui.postDelayed(hidePrompt, 7000)
-            }
-        }
-    }
-
-    // =====================================================================
-    // Bokeh: elaborazione in background (una alla volta, le altre restano in coda)
-    // =====================================================================
-    private fun bokehHandler(): Handler {
-        bokehH?.let { return it }
-        val t = HandlerThread("bokeh", android.os.Process.THREAD_PRIORITY_BACKGROUND)
-        t.start()
-        return Handler(t.looper).also { bokehH = it }
-    }
-
-    private fun updateBokehBusy() {
-        val n = bokehPending.get()
-        busyV.count = n
-        busyV.visibility = if (n > 0) View.VISIBLE else View.GONE
-        busyV.invalidate()
-    }
-
-    /** Elabora le due foto già salvate e salva il risultato (_bokeh) nella stessa cartella. Si può continuare a scattare. */
-    private fun enqueueBokeh(uris: List<Uri>, stamp: String, ori: Int) {
-        bokehPending.incrementAndGet()
-        ui.post { updateBokehBusy() }
-        bokehHandler().post {
-            var res: Uri? = null
-            var th: Bitmap? = null
-            var err = ""
-            try {
-                if (!OpenCVLoader.initLocal()) throw IllegalStateException("OpenCV non si carica")
-                val jpegs = uris.map { u -> contentResolver.openInputStream(u)!!.use { it.readBytes() } }
-                val out = BokehUno.process(jpegs[0], ori)   // foto singola: livelli di sfocatura dal piano a fuoco
-                res = saveJpeg(out, "_bokeh", stamp)
-                th = makeThumb(out, 0)    // il risultato è già raddrizzato
-            } catch (e: Throwable) {
-                err = e.message ?: e.javaClass.simpleName
-            }
-            bokehPending.decrementAndGet()
-            val ru = res
-            val tb = th
-            ui.post {
-                updateBokehBusy()
-                if (ru != null) {
-                    lastUri = ru
-                    if (tb != null) thumbV.setImageBitmap(tb)
-                    promptTxt.text = "Bokeh pronto"
-                    promptV.visibility = View.VISIBLE
-                    ui.removeCallbacks(hidePrompt)
-                    ui.postDelayed(hidePrompt, 7000)
-                } else toast("Bokeh non riuscito: $err")
             }
         }
     }
@@ -1783,11 +1676,8 @@ class MainActivity : Activity() {
         null
     }
 
-    /** Le due foto del bokeh hanno lo stesso nome, la seconda con _2: in ordine alfabetico sono nitida e al minimo del fuoco. */
-    private fun saveJpeg(bytes: ByteArray, suffix: String = "", stampIn: String? = null): Uri? {
-        val stamp = stampIn ?: if (seqStep != 0 && seqStamp.isNotEmpty()) seqStamp
-            else SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val name = "MACRO_" + stamp + suffix + ".jpg"
+    private fun saveJpeg(bytes: ByteArray): Uri? {
+        val name = "MACRO_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
 
         val tree = prefs.getString("tree", null)
         if (tree != null) {
