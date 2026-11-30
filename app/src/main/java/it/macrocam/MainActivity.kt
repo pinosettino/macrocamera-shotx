@@ -87,6 +87,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val BUILD_TAG = "build 24 · lampada e flash"
+private const val FLASH_PRE_MS = 450L   // attesa tra accensione del LED e scatto con il flash
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -539,8 +540,9 @@ class MainActivity : Activity() {
     private var exLock = false        // esposizione bloccata (manopola verde)
     private var aeLockOk = false
     private var flashOk = false       // il telefono ha il LED
-    private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
+    @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
+    @Volatile private var flashTorch = false   // durante uno scatto con flash: LED acceso in modalità torcia
 
     private lateinit var promptTxt: TextView
 
@@ -661,6 +663,7 @@ class MainActivity : Activity() {
         ui.removeCallbacks(zoomOffR)
         if (exLock) { exLock = false; applyExLock() }
         lampOn = false
+        flashTorch = false
         applyLampFlash()
         closeCamera()
         bgT?.quitSafely()
@@ -1497,7 +1500,7 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
             if (wbLockBtn && awbLockOk) b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
-        if (flashOk && lampOn) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+        if (flashOk && (lampOn || flashTorch)) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
         if (zoom && macroOn) b.set(CaptureRequest.SCALER_CROP_REGION, cropFor(zoomF))
     }
 
@@ -1597,7 +1600,21 @@ class MainActivity : Activity() {
             updateReticle()
             update()
         }
-        bg?.postDelayed({ focusThenFire() }, if (shotWasZoomed) 300L else 0L)
+        // flash: si accende il LED (torcia) e si aspetta che luce ed esposizione si assestino, poi si scatta
+        var wait = if (shotWasZoomed) 300L else 0L
+        if (flashOk && flashOn && !lampOn) {
+            flashTorch = true
+            update()
+            wait += FLASH_PRE_MS
+        }
+        bg?.postDelayed({ focusThenFire() }, wait)
+    }
+
+    /** Fine dello scatto con flash: il LED si spegne (se la lampada non è accesa). */
+    private fun endFlash() {
+        if (!flashTorch) return
+        flashTorch = false
+        update()
     }
 
     private fun waitLens(n: Int) {
@@ -1612,21 +1629,18 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
-            if (flashOk && flashOn && !lampOn) {
-                // flash allo scatto (con la lampada accesa il LED è già in modalità torcia)
-                if (isoVal == 0) b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
-            }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
+                    endFlash()
                     restoreZoom()
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
                     busy = false
+                    endFlash()
                     restoreZoom()
                     vShot = "scatto fallito"
                     toast("Scatto non riuscito")
@@ -1634,6 +1648,7 @@ class MainActivity : Activity() {
             }, bg)
         } catch (e: Exception) {
             busy = false
+            endFlash()
             restoreZoom()
             vShot = "errore: ${e.message}"
             toast("Scatto: ${e.message}")
