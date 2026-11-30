@@ -22,7 +22,7 @@ import kotlin.math.min
  */
 object BokehUno {
     /** Tolleranza sulla sfocatura: più alta = più cose restano nitide. */
-    @Volatile var tau = 1.2
+    @Volatile var tau = 1.8
     /** Raggio massimo del disco di sfocatura, in frazione del lato lungo dell'immagine. */
     @Volatile var sfocatura = 0.065
 
