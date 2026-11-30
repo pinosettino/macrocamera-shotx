@@ -32,9 +32,10 @@ import kotlin.math.roundToInt
  */
 object BokehDue {
     /** Tolleranza sulla sfocatura: più alta = più cose restano nitide. 1.4 è il valore di partenza (macro, soggetto singolo). */
-    @Volatile var tau = 2.0
+    @Volatile var tau = 1.4
 
     private const val LAVORO = 1000                      // lato lungo per misurare la nitidezza
+    private const val SOGLIA_BORDO = 12.0                // gradiente minimo (su 255) perché un bordo conti: sotto è rumore
     private val LATI = intArrayOf(2400, 1600, 1200)      // lato lungo di lavoro; se manca memoria si riprova più piccolo
     private val F32 = CvType.CV_32F
     private val ZERO = Size(0.0, 0.0)
@@ -74,7 +75,7 @@ object BokehDue {
     // ------------------------------------------------------------------
     // Opacità della foto nitida
     // ------------------------------------------------------------------
-    private fun grad(g: Mat, s: Double): Mat {
+    internal fun grad(g: Mat, s: Double): Mat {
         val q = Mat()
         Imgproc.GaussianBlur(g, q, ZERO, s)
         val gx = Mat()
@@ -88,7 +89,7 @@ object BokehDue {
     }
 
     /** Percentile (0..100) dei soli valori > 0, su un campione; la Mat deve essere a un canale float e continua. */
-    private fun pctPos(m: Mat, p: Double): Double {
+    internal fun pctPos(m: Mat, p: Double): Double {
         val n = m.total().toInt()
         val all = FloatArray(n)
         m.get(0, 0, all)
@@ -102,7 +103,7 @@ object BokehDue {
     }
 
     /** Tiene solo le componenti connesse con area >= minArea (8U 0/255 -> 8U 0/255). */
-    private fun removeSmall(bin8: Mat, minArea: Int): Mat {
+    internal fun removeSmall(bin8: Mat, minArea: Int): Mat {
         val labels = Mat()
         val stats = Mat()
         val cent = Mat()
@@ -137,7 +138,7 @@ object BokehDue {
         val p1 = Mat()
         Core.compare(ma, dil, p1, Core.CMP_GE)
         val p2 = Mat()
-        Core.compare(ma, Scalar(6.0 / 255.0), p2, Core.CMP_GT)
+        Core.compare(ma, Scalar(SOGLIA_BORDO / 255.0), p2, Core.CMP_GT)
         Core.bitwise_and(p1, p2, p1)
         val pf = Mat()
         p1.convertTo(pf, F32, 1.0 / 255.0)
@@ -376,7 +377,7 @@ object BokehDue {
     // Lettura
     // ------------------------------------------------------------------
     /** JPEG -> RGB float 0..1, lato lungo al massimo 'side'. L'EXIF non viene applicato (le tre foto hanno lo stesso). */
-    private fun decode(bytes: ByteArray, side: Int): Mat {
+    internal fun decode(bytes: ByteArray, side: Int): Mat {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
         var ss = 1
@@ -417,19 +418,19 @@ object BokehDue {
     // ------------------------------------------------------------------
     // Utilità
     // ------------------------------------------------------------------
-    private fun gray(rgb: Mat): Mat {
+    internal fun gray(rgb: Mat): Mat {
         val g = Mat()
         Imgproc.cvtColor(rgb, g, Imgproc.COLOR_RGB2GRAY)
         return g
     }
 
-    private fun clip01(m: Mat) {
+    internal fun clip01(m: Mat) {
         Core.max(m, Scalar(0.0), m)
         Core.min(m, Scalar(1.0), m)
     }
 
     /** 3x² - 2x³ sul valore già compreso in 0..1 (dopo il clip). */
-    private fun smooth(x: Mat) {
+    internal fun smooth(x: Mat) {
         clip01(x)
         val t = Mat()
         x.convertTo(t, F32, -2.0, 3.0)
@@ -448,7 +449,7 @@ object BokehDue {
     }
 
     /** Guided filter (He et al.), guida a un canale. */
-    private fun guided(guide: Mat, p: Mat, r: Int, eps: Double): Mat {
+    internal fun guided(guide: Mat, p: Mat, r: Int, eps: Double): Mat {
         val mI = box(guide, r)
         val mp = box(p, r)
         val tmp = Mat()
@@ -537,7 +538,7 @@ object BokehDue {
     // Uscita
     // ------------------------------------------------------------------
     /** Ritaglia alla zona presente in tutte e tre le foto, raddrizza e comprime in JPEG. */
-    private fun encode(out: Mat, valid: Mat, ori: Int): ByteArray {
+    internal fun encode(out: Mat, valid: Mat, ori: Int): ByteArray {
         val w = out.cols()
         val h = out.rows()
         val ok32 = Mat()

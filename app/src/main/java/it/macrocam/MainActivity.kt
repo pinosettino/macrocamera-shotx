@@ -1614,15 +1614,15 @@ class MainActivity : Activity() {
         flashV.alpha = 0.7f
         flashV.animate().alpha(0f).setDuration(250).start()
         if (bokehActive && macroOn && manualFocus) {
-            if (effMin - focusD >= BOKEH_GAP_D) {
+            run {
                 seqStep = 1
                 seqFocus0 = focusD
                 seqUris.clear()
                 seqStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 seqLock = true
-                toast("Bokeh: tieni fermo il telefono (2 foto)")
+                toast("Bokeh: foto singola")
                 update()      // porta nell'anteprima il blocco di esposizione e bianco
-            } else toast("Fuoco già vicino al minimo: foto normale, senza bokeh")
+            }
         }
         if (afAssist && zoomed) {
             // con lo zoom attivo lo scatto è a campo intero e il driver rifocalizza: si scatta nelle stesse condizioni
@@ -1705,22 +1705,17 @@ class MainActivity : Activity() {
         val step = seqStep
         val uri = try { saveJpeg(bytes, if (step >= 2) "_$step" else "") } catch (e: Exception) { null }
         val th = if (step <= 1) makeThumb(bytes, ori) else null    // miniatura e «Apri» restano sulla foto nitida
-        vShot = if (uri == null) "salvataggio fallito" else if (step == 0) "foto salvata" else "bokeh: foto $step/2 salvata"
+        vShot = if (uri == null) "salvataggio fallito" else if (step == 0) "foto salvata" else "bokeh: foto singola salvata"
         if (step != 0 && uri != null) seqUris.add(uri)
-        if (step == 1 && uri != null) {
-            if (step == 1) runOnUiThread { lastUri = uri; if (th != null) thumbV.setImageBitmap(th) }
-            nextBokehShot(step + 1)
-            return
-        }
         val stamp = seqStamp
-        val job: List<Uri>? = if (step == 2 && uri != null) ArrayList(seqUris) else null
+        val job: List<Uri>? = if (step == 1 && uri != null) ArrayList(seqUris) else null
         if (step != 0) endBokehSeq()
         if (job != null) enqueueBokeh(job, stamp, ori)
         runOnUiThread {
             busy = false
             if (uri == null) toast("Salvataggio non riuscito") else {
                 if (step <= 1) { lastUri = uri; if (th != null) thumbV.setImageBitmap(th) }
-                promptTxt.text = if (step == 2) "Bokeh in elaborazione…" else "Foto salvata"
+                promptTxt.text = if (step == 1 && job != null) "Bokeh in elaborazione…" else "Foto salvata"
                 promptV.visibility = View.VISIBLE
                 ui.removeCallbacks(hidePrompt)
                 ui.postDelayed(hidePrompt, 7000)
@@ -1756,7 +1751,7 @@ class MainActivity : Activity() {
             try {
                 if (!OpenCVLoader.initLocal()) throw IllegalStateException("OpenCV non si carica")
                 val jpegs = uris.map { u -> contentResolver.openInputStream(u)!!.use { it.readBytes() } }
-                val out = BokehDue.process(jpegs, ori)   // jpegs[0] = nitida, jpegs[1] = al minimo del fuoco
+                val out = BokehUno.process(jpegs[0], ori)   // foto singola: livelli di sfocatura dal piano a fuoco
                 res = saveJpeg(out, "_bokeh", stamp)
                 th = makeThumb(out, 0)    // il risultato è già raddrizzato
             } catch (e: Throwable) {
