@@ -87,7 +87,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val FLASH_SETTLE_MS = 700L   // attesa perché l'esposizione automatica si assesti sul valore ridotto
-private const val BUILD_TAG = "build 33 · AF su scatto normale + anti-sbiancamento flash"
+private const val BUILD_TAG = "build 35 · diagnostica distanza flash + filtro anti-salto"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -1188,7 +1188,15 @@ class MainActivity : Activity() {
 
     private fun flashLine(): String {
         if (!flashOk) return "Flash LED: non presente"
-        return "Flash ultimo scatto: " + flashStateName(lastFlashState) + " · modo: " + lastFlashStrategy
+        val cutStr = String.format(Locale.US, "%.1f", flashCutNow())
+        val dEff = effectiveFlashDiopters()
+        val distInfo = if (flashCut < 0f && macroOn && dEff > 0.05f) {
+            " · dist. flash " + String.format(Locale.US, "%.1f", 100f / dEff) + " cm (" +
+                String.format(Locale.US, "%.2f", dEff) + "D) → -" + cutStr + " EV"
+        } else {
+            " · taglio -" + cutStr + " EV"
+        }
+        return "Flash ultimo scatto: " + flashStateName(lastFlashState) + " · modo: " + lastFlashStrategy + distInfo
     }
 
     private var zoomHint = false
@@ -1219,16 +1227,19 @@ class MainActivity : Activity() {
         update()
     }
 
+    private fun effectiveFlashDiopters(): Float {
+        if (macroOn && manualFocus && focusD > 0f) return focusD
+        return gotFocusD
+    }
+
     private fun flashCutNow(): Float {
         if (flashCut >= 0f) return flashCut
         if (!macroOn) {
-            // In modalità normale, man mano che ci si avvicina (gotFocusD sale, es. da 0.25D a 1.0D+),
-            // riduciamo maggiormente l'esposizione per evitare che il lampo sbianca la foto.
-            val d = if (gotFocusD > 0.05f) gotFocusD else 0.8f
-            return (1.5f + 2.0f * ln(max(0.5f, d / 0.25f)) / ln(2f)).coerceIn(1.5f, 4.0f)
+            // In modalità normale usiamo una riduzione base moderata e costante (1.5 EV)
+            return 1.5f
         }
-        val d = if (manualFocus && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 0f
-        if (d <= 0f) return 0f
+        val d = effectiveFlashDiopters()
+        if (d <= 0.05f) return 0f
         return (2f * ln(0.3f * d) / ln(2f)).coerceIn(0f, 4f)
     }
 
@@ -1534,7 +1545,13 @@ class MainActivity : Activity() {
             res.get(CaptureResult.CONTROL_AE_STATE)?.let { aeState = it }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it; expSeen = true }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it; isoSeen = true }
-            res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { gotFocusD = it }
+            res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { rawD ->
+                if (rawD >= 0f && rawD <= 25f) {
+                    // Filtra i salti bruschi quando la lente è in movimento o in transizione
+                    gotFocusD = if (gotFocusD <= 0.01f || lensMoving) rawD
+                    else gotFocusD * 0.65f + rawD * 0.35f
+                }
+            }
             if (!usedManual) {
                 res.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { baseG = it }
                 res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { baseT = it }
@@ -1619,24 +1636,8 @@ class MainActivity : Activity() {
             updateReticle()
             update()
         }
-        if (!macroOn && afModeOk) {
-            bg?.post {
-                try {
-                    val s = session
-                    val c = cam
-                    val ps = pSurface
-                    if (s != null && c != null && ps != null) {
-                        val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                        b.addTarget(ps)
-                        fill(b, false)
-                        b.set(CaptureRequest.CONTROL_AF_MODE, afModeVal)
-                        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-                        afState = -1
-                        s.capture(b.build(), prevCb, bg)
-                    }
-                } catch (_: Exception) {}
-            }
-            bg?.postDelayed({ waitAf(0) }, 350L)
+        if (!macroOn) {
+            bg?.postDelayed({ preCapture() }, 80L)
             return
         }
         val wait = if (shotWasZoomed) 300L else 0L
@@ -1721,6 +1722,9 @@ class MainActivity : Activity() {
                 } else {
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+                    if (isoVal == 0 && aeLockOk) {
+                        b.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                    }
                 }
             }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
