@@ -87,7 +87,7 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val BUILD_TAG = "build 25 · flash da rifare"
+private const val BUILD_TAG = "build 26 · flash come la fotocamera nativa"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -543,6 +543,7 @@ class MainActivity : Activity() {
     private var flashOk = false       // il telefono ha il LED
     @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
+    @Volatile private var flashSeq = false     // sequenza di scatto con flash in corso
 
     private lateinit var promptTxt: TextView
 
@@ -663,6 +664,7 @@ class MainActivity : Activity() {
         ui.removeCallbacks(zoomOffR)
         if (exLock) { exLock = false; applyExLock() }
         lampOn = false
+        flashSeq = false
         applyLampFlash()
         closeCamera()
         bgT?.quitSafely()
@@ -1290,7 +1292,7 @@ class MainActivity : Activity() {
         update()
     }
 
-    /** Flash: per ora solo l'icona (acceso/spento); la logica dello scatto con flash va riscritta da capo. */
+    /** Flash: acceso = lampeggia sempre allo scatto, come "flash attivo" della fotocamera nativa. */
     private fun toggleFlash() {
         if (!flashOk) return
         flashOn = !flashOn
@@ -1474,7 +1476,8 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
         if (isoVal == 0) {
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_MODE,
+                if (flashSeq) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CameraMetadata.CONTROL_AE_MODE_ON)
             val idx = if (aeStep > 0f) (exEv / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
             if (exLock && aeLockOk) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
@@ -1604,7 +1607,49 @@ class MainActivity : Activity() {
     }
 
     private fun waitLens(n: Int) {
-        if (lensMoving && n < 10) bg?.postDelayed({ waitLens(n + 1) }, 80) else fire()
+        if (lensMoving && n < 10) bg?.postDelayed({ waitLens(n + 1) }, 80) else preCapture()
+    }
+
+    /**
+     * Sequenza del flash come nella fotocamera nativa: (1) fuoco, (2) precattura dell'esposizione con
+     * AE "sempre flash" (il telefono calcola esposizione e potenza del lampo, senza accendere il LED),
+     * (3) scatto con il lampo vero. Con la lampada accesa il flash non serve: la luce c'è già.
+     */
+    private fun preCapture() {
+        if (!(flashOk && flashOn && !lampOn)) { fire(); return }
+        flashSeq = true
+        if (isoVal != 0) { fire(); return }      // esposizione manuale: niente precattura, il lampo parte solo allo scatto
+        try {
+            val s = session ?: throw IllegalStateException("sessione chiusa")
+            val c = cam ?: throw IllegalStateException("camera chiusa")
+            val ps = pSurface ?: throw IllegalStateException("anteprima chiusa")
+            val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(ps)
+            fill(b, false)
+            b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            aeState = -1
+            s.capture(b.build(), prevCb, bg)
+            // da qui in poi l'anteprima continua con AE sempre-flash, così la precattura non si interrompe
+            update()
+            bg?.postDelayed({ waitPrecapture(0) }, 200)
+        } catch (e: Exception) {
+            fire()
+        }
+    }
+
+    private fun waitPrecapture(n: Int) {
+        val st = aeState
+        val done = st == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            st == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+            st == CaptureResult.CONTROL_AE_STATE_LOCKED
+        if (!done && n < 30) bg?.postDelayed({ waitPrecapture(n + 1) }, 100) else fire()
+    }
+
+    /** Fine della sequenza flash: l'anteprima torna all'esposizione normale. */
+    private fun endFlash() {
+        if (!flashSeq) return
+        flashSeq = false
+        update()
     }
 
     private fun fire() {
@@ -1615,16 +1660,19 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
+            if (flashSeq) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
+                    endFlash()
                     restoreZoom()
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
                     busy = false
+                    endFlash()
                     restoreZoom()
                     vShot = "scatto fallito"
                     toast("Scatto non riuscito")
@@ -1632,6 +1680,7 @@ class MainActivity : Activity() {
             }, bg)
         } catch (e: Exception) {
             busy = false
+            endFlash()
             restoreZoom()
             vShot = "errore: ${e.message}"
             toast("Scatto: ${e.message}")
