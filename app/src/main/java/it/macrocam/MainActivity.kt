@@ -504,6 +504,7 @@ class MainActivity : Activity() {
         if (afAutoOk) CameraMetadata.CONTROL_AF_MODE_AUTO else CameraMetadata.CONTROL_AF_MODE_MACRO
     private var maxAfRegions = 0
     @Volatile private var afState = -1
+    @Volatile private var aeState = -1
     /** Telefoni senza fuoco manuale (es. fotocamere LEGACY): si usa l'autofocus in modalità macro. */
     private val afAssist: Boolean get() = macroOn && !manualFocus && afModeOk
     private var manualOk = false
@@ -1522,6 +1523,7 @@ class MainActivity : Activity() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
             lensMoving = res.get(CaptureResult.LENS_STATE) == CameraMetadata.LENS_STATE_MOVING
             res.get(CaptureResult.CONTROL_AF_STATE)?.let { afState = it }
+            res.get(CaptureResult.CONTROL_AE_STATE)?.let { aeState = it }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it; expSeen = true }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it; isoSeen = true }
             res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { gotFocusD = it }
@@ -1616,12 +1618,40 @@ class MainActivity : Activity() {
         }
         // flash: si accende il LED (torcia) e si aspetta che luce ed esposizione si assestino, poi si scatta
         var wait = if (shotWasZoomed) 300L else 0L
-        if (flashOk && flashOn && !lampOn) {
-            flashTorch = true
-            update()
-            wait += FLASH_PRE_MS
+        val useFlash = flashOk && flashOn && !lampOn
+        if (useFlash) { flashTorch = true; update() }
+        bg?.postDelayed({ if (useFlash) flashSettle() else focusThenFire() }, wait)
+    }
+
+    /**
+     * Scatto con flash: con il LED appena acceso l'esposizione automatica è ancora tarata sul buio e brucia la foto.
+     * Si lancia la precattura (fa convergere l'esposizione sulla nuova luce) e si aspetta che finisca.
+     * Con ISO manuale l'esposizione è fissa: basta una breve attesa.
+     */
+    private fun flashSettle() {
+        if (isoVal != 0) { bg?.postDelayed({ focusThenFire() }, FLASH_PRE_MS); return }
+        try {
+            val s = session ?: throw IllegalStateException("sessione chiusa")
+            val c = cam ?: throw IllegalStateException("camera chiusa")
+            val ps = pSurface ?: throw IllegalStateException("anteprima chiusa")
+            val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(ps)
+            fill(b, zoomed)
+            b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            aeState = -1
+            s.capture(b.build(), prevCb, bg)
+            bg?.postDelayed({ waitAe(0) }, 300)
+        } catch (e: Exception) {
+            bg?.postDelayed({ focusThenFire() }, FLASH_PRE_MS)
         }
-        bg?.postDelayed({ focusThenFire() }, wait)
+    }
+
+    private fun waitAe(n: Int) {
+        val done = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+        if (!done && n < 25) bg?.postDelayed({ waitAe(n + 1) }, 100)
+        else bg?.postDelayed({ focusThenFire() }, 150)
     }
 
     /** Fine dello scatto con flash: il LED si spegne (se la lampada non è accesa). */
