@@ -86,8 +86,9 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val FLASH_SETTLE_MS = 700L   // attesa perché l'esposizione automatica si assesti sul valore ridotto
-private const val BUILD_TAG = "build 35 · diagnostica distanza flash + filtro anti-salto"
+private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
+private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
+private const val BUILD_TAG = "build 36 · flash: misura preliminare sincronizzata + modalità torcia"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -548,6 +549,13 @@ class MainActivity : Activity() {
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
     @Volatile private var flashSeq = false     // scatto con flash in corso
     @Volatile private var flashCut = -1f       // EV tolti all'esposizione dello scatto con flash: -1 = automatico (distanza di fuoco), 0..4 = fisso
+    private var flashMode = 0                  // 0 = flash vero (impulso del LED), 1 = torcia (luce continua durante lo scatto)
+    @Volatile private var flashTorchSeq = false   // lo scatto con flash in corso usa la torcia invece dell'impulso
+    @Volatile private var precapPhase = 0      // misura preliminare: 0 inattiva, 1 attendo che parta, 2 attendo che finisca
+    @Volatile private var precapToken = 0
+    @Volatile private var precapT0 = 0L
+    @Volatile private var precapSeenMs = 0L
+    @Volatile private var precapInfo = "—"
 
     private lateinit var promptTxt: TextView
 
@@ -643,6 +651,7 @@ class MainActivity : Activity() {
         coverFit = prefs.getInt("fit", 1) == 1
         flashOn = prefs.getBoolean("flash", false)
         flashCut = prefs.getInt("flashcut", -1).toFloat()
+        flashMode = prefs.getInt("flashmode", 0)
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
@@ -669,6 +678,8 @@ class MainActivity : Activity() {
         if (exLock) { exLock = false; applyExLock() }
         lampOn = false
         flashSeq = false
+        flashTorchSeq = false
+        precapPhase = 0
         applyLampFlash()
         closeCamera()
         bgT?.quitSafely()
@@ -1196,7 +1207,8 @@ class MainActivity : Activity() {
         } else {
             " · taglio -" + cutStr + " EV"
         }
-        return "Flash ultimo scatto: " + flashStateName(lastFlashState) + " · modo: " + lastFlashStrategy + distInfo
+        return "Flash ultimo scatto: " + flashStateName(lastFlashState) + " · modo: " + lastFlashStrategy + distInfo +
+            "\nMisura preliminare: " + precapInfo
     }
 
     private var zoomHint = false
@@ -1234,6 +1246,7 @@ class MainActivity : Activity() {
 
     private fun flashCutNow(): Float {
         if (flashCut >= 0f) return flashCut
+        if (flashTorchSeq && isoVal == 0) return 0f   // torcia + ISO automatico: l'esposizione si adatta da sola
         if (!macroOn) {
             // In modalità normale usiamo una riduzione base moderata e costante (1.5 EV)
             return 1.5f
@@ -1500,7 +1513,7 @@ class MainActivity : Activity() {
         } else {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
-        val wantFlashAe = flashOk && (flashOn || flashSeq) && !lampOn && isoVal == 0 && aeAlwaysFlashOk
+        val wantFlashAe = flashOk && flashSeq && !flashTorchSeq && !lampOn && isoVal == 0 && aeAlwaysFlashOk
         if (isoVal == 0) {
             b.set(
                 CaptureRequest.CONTROL_AE_MODE,
@@ -1510,7 +1523,7 @@ class MainActivity : Activity() {
             val ev = exEv - (if (flashSeq) flashCutNow() else 0f)
             val idx = if (aeStep > 0f) (ev / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
-            if (exLock && aeLockOk) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            if (exLock && aeLockOk && !flashSeq) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
         } else {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
@@ -1530,7 +1543,7 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
             if (wbLockBtn && awbLockOk) b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
-        if (flashOk && lampOn) {
+        if (flashOk && (lampOn || (flashSeq && flashTorchSeq))) {
             b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
         } else if (!wantFlashAe) {
             b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
@@ -1543,6 +1556,7 @@ class MainActivity : Activity() {
             lensMoving = res.get(CaptureResult.LENS_STATE) == CameraMetadata.LENS_STATE_MOVING
             res.get(CaptureResult.CONTROL_AF_STATE)?.let { afState = it }
             res.get(CaptureResult.CONTROL_AE_STATE)?.let { aeState = it }
+            precapStep(res.get(CaptureResult.CONTROL_AE_STATE))
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it; expSeen = true }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it; isoSeen = true }
             res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { rawD ->
@@ -1654,19 +1668,36 @@ class MainActivity : Activity() {
             fire()
             return
         }
+        // Flash vero solo con ISO automatico e AE_MODE_ON_ALWAYS_FLASH; in tutti gli altri casi (o se scelta nelle impostazioni) torcia.
+        val real = flashMode == 0 && isoVal == 0 && aeAlwaysFlashOk
+        flashTorchSeq = !real
         flashSeq = true
-        if (isoVal == 0 && aeAlwaysFlashOk && macroOn) {
-            lastFlashStrategy = "ALWAYS_FLASH + AE_PRECAPTURE"
+        if (real) {
+            lastFlashStrategy = "flash vero: ALWAYS_FLASH + misura preliminare sincronizzata"
             triggerAePrecapture()
         } else {
-            lastFlashStrategy = if (!macroOn) "NORMALE + AE_ON + EV_CUT + SINGLE"
-                else if (isoVal != 0) "ISO fisso + FLASH_MODE_SINGLE"
-                else "FLASH_MODE_SINGLE"
+            lastFlashStrategy = if (isoVal != 0) "torcia + esposizione manuale" else "torcia + esposizione automatica"
+            precapInfo = "non usata (torcia)"
             update()
-            bg?.postDelayed({ fire() }, if (isoVal == 0) FLASH_SETTLE_MS else 200L)
+            if (isoVal == 0) bg?.postDelayed({ waitTorchAe(0) }, TORCH_SETTLE_MS)
+            else bg?.postDelayed({ fire() }, 300L)
         }
     }
 
+    /** Torcia accesa: aspetta che l'esposizione automatica si sia assestata sulla scena illuminata, poi scatta. */
+    private fun waitTorchAe(n: Int) {
+        val done = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+        if (!done && n < 15) bg?.postDelayed({ waitTorchAe(n + 1) }, 100L)
+        else bg?.postDelayed({ fire() }, 100L)
+    }
+
+    /**
+     * Flash vero. 1) imposto esposizione (con il taglio EV) e ALWAYS_FLASH, 2) dopo un attimo mando il trigger della
+     * misura preliminare (pre-lampo), 3) scatto SUBITO quando il telefono dichiara la misura finita, senza toccare altro.
+     * Prima si scattava appena si vedeva uno stato AE «vecchio» (CONVERGED/FLASH_REQUIRED): la foto partiva a metà del
+     * pre-lampo, con potenza sbagliata (bruciata) o senza lampo (buia).
+     */
     private fun triggerAePrecapture() {
         try {
             val c = cam ?: run { fire(); return }
@@ -1676,36 +1707,87 @@ class MainActivity : Activity() {
             rep.addTarget(ps)
             fill(rep, zoomed)
             s.setRepeatingRequest(rep.build(), prevCb, bg)
+        } catch (e: Exception) {
+            fire()
+            return
+        }
+        bg?.postDelayed({ sendPrecaptureTrigger() }, 250L)
+    }
 
+    private fun sendPrecaptureTrigger() {
+        try {
+            val c = cam ?: run { fire(); return }
+            val s = session ?: run { fire(); return }
+            val ps = pSurface ?: run { fire(); return }
             val trig = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             trig.addTarget(ps)
             fill(trig, zoomed)
             trig.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            val tok = ++precapToken
+            precapT0 = System.currentTimeMillis()
+            precapSeenMs = 0L
+            precapInfo = "in corso…"
             aeState = -1
+            precapPhase = 1
             s.capture(trig.build(), prevCb, bg)
-            bg?.postDelayed({ waitAePrecapture(0) }, 120L)
+            bg?.postDelayed({
+                if (precapToken == tok && precapPhase != 0) {
+                    precapInfo = "TIMEOUT in fase $precapPhase (1 = il telefono non è mai entrato in PRECAPTURE) dopo " +
+                        (System.currentTimeMillis() - precapT0) + " ms"
+                    precapPhase = 0
+                    fire()
+                }
+            }, PRECAP_TIMEOUT_MS)
         } catch (e: Exception) {
+            precapPhase = 0
+            precapInfo = "errore: ${e.message}"
             fire()
         }
     }
 
-    private fun waitAePrecapture(n: Int) {
-        val done = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
-            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
-        if (!done && n < 15) {
-            bg?.postDelayed({ waitAePrecapture(n + 1) }, 80L)
-        } else {
-            // Diamo tempo all'AE di applicare la riduzione EV calcolata per il flash prima dello scatto
-            update()
-            bg?.postDelayed({ fire() }, 250L)
+    /** Chiamata a ogni risultato della camera: segue la misura preliminare e scatta appena è davvero finita. */
+    private fun precapStep(st: Int?) {
+        val ph = precapPhase
+        if (ph == 0) return
+        val dt = System.currentTimeMillis() - precapT0
+        if (st == null) {
+            precapPhase = 0
+            precapInfo = "il telefono non riporta lo stato AE → attesa fissa"
+            bg?.postDelayed({ fire() }, 900L)
+            return
+        }
+        if (ph == 1) {
+            if (st == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) { precapPhase = 2; precapSeenMs = dt }
+        } else if (st != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+            precapPhase = 0
+            precapInfo = "ok · iniziata dopo $precapSeenMs ms, finita dopo $dt ms"
+            fire()
+        }
+    }
+
+    private fun cancelPrecapture() {
+        if (Build.VERSION.SDK_INT < 23) return
+        try {
+            val c = cam ?: return
+            val s = session ?: return
+            val ps = pSurface ?: return
+            val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(ps)
+            fill(b, zoomed)
+            b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL)
+            s.capture(b.build(), prevCb, bg)
+        } catch (e: Exception) {
         }
     }
 
     private fun endFlash() {
         if (!flashSeq) return
+        val wasTorch = flashTorchSeq
         flashSeq = false
+        flashTorchSeq = false
+        precapPhase = 0
         update()
+        if (!wasTorch) cancelPrecapture()
     }
 
     private fun fire() {
@@ -1716,17 +1798,8 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
-            if (flashSeq) {
-                if (isoVal == 0 && aeAlwaysFlashOk && macroOn) {
-                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-                } else {
-                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                    b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
-                    if (isoVal == 0 && aeLockOk) {
-                        b.set(CaptureRequest.CONTROL_AE_LOCK, true)
-                    }
-                }
-            }
+            // flash/torcia: fill() imposta già gli stessi parametri dell'anteprima (ALWAYS_FLASH oppure TORCH), così lo scatto
+            // non cambia nulla rispetto alla misura appena fatta.
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
@@ -1734,9 +1807,8 @@ class MainActivity : Activity() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     val fst = res.get(CaptureResult.FLASH_STATE) ?: CaptureResult.FLASH_STATE_UNAVAILABLE
                     lastFlashState = fst
-                    if (flashSeq && fst != CaptureResult.FLASH_STATE_FIRED) {
-                        val hint = if (isoVal != 0) " (su Galaxy S9 il flash richiede ISO AUTO)" else ""
-                        toast("Flash non scattato: ${flashStateName(fst)}$hint")
+                    if (flashSeq && !flashTorchSeq && fst != CaptureResult.FLASH_STATE_FIRED) {
+                        toast("Flash non scattato: ${flashStateName(fst)} · prova «Torcia» nelle impostazioni")
                     }
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
                     endFlash()
@@ -2005,6 +2077,17 @@ class MainActivity : Activity() {
         }
 
         if (flashOk) {
+            box.addView(label("FLASH: METODO"))
+            fun fm(v: Int, t: String) = btn(t, flashMode == v) {
+                flashMode = v
+                prefs.edit().putInt("flashmode", v).apply()
+                fillSettings(box)
+            }
+            box.addView(row(fm(0, "Flash vero\n(impulso del LED)"), fm(1, "Torcia\n(luce continua)")))
+            box.addView(TextView(this).apply {
+                text = "Flash vero: la potenza la decide il telefono con un pre-lampo di misura. Torcia: il LED resta acceso circa un secondo intorno allo scatto e l'esposizione si adatta da sola (più affidabile, meno potente). Con ISO manuale si usa sempre la torcia."
+                setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
+            })
             box.addView(label("FLASH: RIDUZIONE DELL'ESPOSIZIONE"))
             fun fb(v: Int) = btn(if (v < 0) "Auto (distanza)" else if (v == 0) "Nessuna" else "−$v EV", flashCut.toInt() == v) {
                 flashCut = v.toFloat()
@@ -2014,7 +2097,7 @@ class MainActivity : Activity() {
             box.addView(row(fb(-1), fb(0)))
             box.addView(row(fb(1), fb(2), fb(3), fb(4)))
             box.addView(TextView(this).apply {
-                text = "Il lampo brucia la foto da vicino. Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV; oltre, niente). Gli altri valori sono fissi. Il telefono può limitare la riduzione in esposizione automatica (di solito a −2 EV): con ISO fisso arriva fino a −4 EV."
+                text = "Con la misura preliminare corretta di solito non serve tagliare: prova prima «Nessuna». Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV). Con la torcia e ISO automatico l'Auto non taglia nulla (l'esposizione si adatta da sola); i valori fissi si applicano sempre. Il telefono può limitare la riduzione in esposizione automatica (di solito a −2 EV)."
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
             })
         }
