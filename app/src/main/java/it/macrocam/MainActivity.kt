@@ -87,7 +87,7 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val BUILD_TAG = "build 26 · flash come la fotocamera nativa"
+private const val BUILD_TAG = "build 28 · prove flash vero"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -544,6 +544,7 @@ class MainActivity : Activity() {
     @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
     @Volatile private var flashSeq = false     // sequenza di scatto con flash in corso
+    private var flashVar = 1                   // variante del lampo da provare (pressione lunga sull'icona del flash)
 
     private lateinit var promptTxt: TextView
 
@@ -639,6 +640,7 @@ class MainActivity : Activity() {
         vmode = prefs.getInt("vmode", 0)
         coverFit = prefs.getInt("fit", 1) == 1
         flashOn = prefs.getBoolean("flash", false)
+        flashVar = prefs.getInt("flashvar", 1).coerceIn(1, 4)
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
@@ -781,6 +783,7 @@ class MainActivity : Activity() {
         }
         lampBtn = icon("Lampada") { toggleLamp() }
         flashBtn = icon("Flash") { toggleFlash() }
+        flashBtn.setOnLongClickListener { cycleFlashVar(); true }
         wrow.addView(lampBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(6) })
         wrow.addView(flashBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(2) })
         wrowV = wrow
@@ -1300,6 +1303,18 @@ class MainActivity : Activity() {
         applyLampFlash()
     }
 
+    /** Pressione lunga sull'icona del flash: cambia la variante del lampo da provare (1..4). */
+    private fun cycleFlashVar() {
+        flashVar = flashVar % 4 + 1
+        prefs.edit().putInt("flashvar", flashVar).apply()
+        toast(when (flashVar) {
+            1 -> "Flash variante 1/4: precattura + sempre-flash"
+            2 -> "Flash variante 2/4: precattura + flash automatico"
+            3 -> "Flash variante 3/4: solo lampo allo scatto"
+            else -> "Flash variante 4/4: precattura dentro lo scatto"
+        })
+    }
+
     private fun applyLampFlash() {
         if (!::lampBtn.isInitialized) return
         if (!flashOk) lampOn = false
@@ -1476,8 +1491,7 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
         if (isoVal == 0) {
-            b.set(CaptureRequest.CONTROL_AE_MODE,
-                if (flashSeq) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_MODE, aeModeNow())
             val idx = if (aeStep > 0f) (exEv / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
             if (exLock && aeLockOk) b.set(CaptureRequest.CONTROL_AE_LOCK, true)
@@ -1606,6 +1620,13 @@ class MainActivity : Activity() {
         bg?.postDelayed({ focusThenFire() }, wait)
     }
 
+    /** Modo AE secondo la variante di flash in prova. */
+    private fun aeModeNow(): Int = if (!flashSeq) CameraMetadata.CONTROL_AE_MODE_ON else when (flashVar) {
+        2 -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+        3 -> CameraMetadata.CONTROL_AE_MODE_ON
+        else -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+    }
+
     private fun waitLens(n: Int) {
         if (lensMoving && n < 10) bg?.postDelayed({ waitLens(n + 1) }, 80) else preCapture()
     }
@@ -1618,7 +1639,7 @@ class MainActivity : Activity() {
     private fun preCapture() {
         if (!(flashOk && flashOn && !lampOn)) { fire(); return }
         flashSeq = true
-        if (isoVal != 0) { fire(); return }      // esposizione manuale: niente precattura, il lampo parte solo allo scatto
+        if (isoVal != 0 || flashVar >= 3) { fire(); return }   // ISO manuale o varianti 3/4: niente precattura separata
         try {
             val s = session ?: throw IllegalStateException("sessione chiusa")
             val c = cam ?: throw IllegalStateException("camera chiusa")
@@ -1660,13 +1681,23 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
-            if (flashSeq) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+            if (flashSeq) {
+                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+                // variante 4: la precattura viaggia dentro la richiesta di scatto stessa
+                if (flashVar == 4 && isoVal == 0) b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
+                    if (flashSeq) {
+                        val st = when (res.get(CaptureResult.FLASH_STATE)) {
+                            0 -> "non disponibile"; 1 -> "in carica"; 2 -> "pronto, NON partito"; 3 -> "PARTITO"; 4 -> "parziale"; else -> "?"
+                        }
+                        toast("Flash variante $flashVar${if (isoVal != 0) " (ISO manuale)" else ""}: $st")
+                    }
                     endFlash()
                     restoreZoom()
                 }
