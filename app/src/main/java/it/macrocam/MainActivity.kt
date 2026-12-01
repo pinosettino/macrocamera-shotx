@@ -87,7 +87,7 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val BUILD_TAG = "build 26 · flash vero (diagnostica)"
+private const val BUILD_TAG = "build 28 · flash normale come nativo"
 private const val FLASH_PRE_MS = 450L   // attesa tra accensione del LED e scatto con il flash
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
@@ -549,6 +549,9 @@ class MainActivity : Activity() {
     @Volatile private var flashReal = false    // durante uno scatto con flash: flash vero, dosato dall'esposizione automatica del telefono
     @Volatile private var fDiag = "nessuno scatto con flash"   // traccia dell'ultimo scatto con flash (si legge nelle Impostazioni)
     @Volatile private var flashRetried = false                 // il flash vero è già stato ritentato con la torcia
+    @Volatile private var flashRealPref = true              // impostazione: flash vero fuori dalla macro (false = torcia)
+    @Volatile private var flashRealBroken = false           // il flash vero non ha funzionato: per questa sessione si usa la torcia
+    @Volatile private var shotPending = false               // scatto con flash inviato e non ancora concluso
     private var aeAlwaysFlashOk = false        // il telefono supporta CONTROL_AE_MODE_ON_ALWAYS_FLASH
 
     private lateinit var promptTxt: TextView
@@ -646,6 +649,7 @@ class MainActivity : Activity() {
         coverFit = prefs.getInt("fit", 1) == 1
         flashOn = prefs.getBoolean("flash", false)
         flashCut = prefs.getInt("flashcut", -1).toFloat()
+        flashRealPref = prefs.getBoolean("flashreal", true)
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
@@ -1645,7 +1649,7 @@ class MainActivity : Activity() {
             // flash vero (impulso forte dosato dal telefono) fuori dalla macro con ISO automatico;
             // in macro o con ISO manuale resta la torcia con riduzione dell'esposizione
             flashRetried = false
-            if (aeAlwaysFlashOk && !macroOn && isoVal == 0) {
+            if (flashRealPref && !flashRealBroken && aeAlwaysFlashOk && !macroOn && isoVal == 0) {
                 flashReal = true
                 fDiag = "flash vero: avvio precattura"
             } else {
@@ -1694,6 +1698,22 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Il flash vero non ha funzionato: si ripiega sulla torcia (come prima) e si rifà lo scatto, una volta sola. */
+    private fun flashFallback(why: String) {
+        if (flashRetried || !flashReal) return
+        flashRetried = true
+        flashRealBroken = true
+        flashReal = false
+        flashTorch = true
+        fDiag = "$why: riprovo con la torcia"
+        update()
+        bg?.postDelayed({ fire() }, FLASH_PRE_MS)
+    }
+
+    private val flashWd = Runnable {
+        if (shotPending && flashReal) flashFallback("flash vero: scatto non concluso in 4 s")
+    }
+
     /** Fine dello scatto con flash: il LED si spegne (se la lampada non è accesa). */
     private fun endFlash() {
         if (!flashTorch && !flashReal) return
@@ -1731,14 +1751,25 @@ class MainActivity : Activity() {
                     b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, t.toLong())
                 }
             }
+            if (flashReal) {
+                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+                shotPending = true
+                bg?.removeCallbacks(flashWd)
+                bg?.postDelayed(flashWd, 4000)
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
+                    shotPending = false
+                    bg?.removeCallbacks(flashWd)
                     if (flashReal) {
                         val fs = res.get(CaptureResult.FLASH_STATE)
+                        // flash non partito: la foto è fatta, ma dal prossimo scatto si usa la torcia
+                        if (fs == CaptureResult.FLASH_STATE_READY || fs == CaptureResult.FLASH_STATE_UNAVAILABLE ||
+                            fs == CaptureResult.FLASH_STATE_CHARGING) flashRealBroken = true
                         fDiag = "flash vero: scatto completato, FLASH_STATE=" + (when (fs) {
                             CaptureResult.FLASH_STATE_FIRED -> "FIRED (partito)"
                             CaptureResult.FLASH_STATE_READY -> "READY (non partito)"
@@ -1752,14 +1783,10 @@ class MainActivity : Activity() {
                     restoreZoom()
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
+                    shotPending = false
+                    bg?.removeCallbacks(flashWd)
                     if (flashReal && !flashRetried) {
-                        // il flash vero non è andato: si ritenta una volta con la torcia, così la foto si fa comunque
-                        flashRetried = true
-                        flashReal = false
-                        flashTorch = true
-                        fDiag = "flash vero FALLITO (motivo ${f.reason}): riprovo con la torcia"
-                        update()
-                        bg?.postDelayed({ fire() }, FLASH_PRE_MS)
+                        flashFallback("flash vero fallito (motivo ${f.reason})")
                         return
                     }
                     busy = false
@@ -2035,6 +2062,15 @@ class MainActivity : Activity() {
             }
             box.addView(row(fb(-1), fb(0)))
             box.addView(row(fb(1), fb(2), fb(3), fb(4)))
+            box.addView(label("FLASH: TIPO DI LUCE (FUORI DALLA MACRO, ISO AUTOMATICO)"))
+            box.addView(row(
+                btn("Torcia", !flashRealPref) { flashRealPref = false; prefs.edit().putBoolean("flashreal", false).apply(); fillSettings(box) },
+                btn("Flash vero (come nativo)", flashRealPref) { flashRealPref = true; prefs.edit().putBoolean("flashreal", true).apply(); fillSettings(box) }
+            ))
+            box.addView(TextView(this).apply {
+                text = "Flash vero: impulso forte dosato dal telefono, come la fotocamera nativa. Se non parte, l'app passa da sola alla torcia. Torcia: luce debole ma sicura."
+                setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
+            })
             box.addView(TextView(this).apply {
                 text = "Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV). Gli altri valori sono fissi (fino a −4 EV). Vale solo per lo scatto con flash, non per la lampada. In esposizione automatica il telefono può limitare la riduzione (di solito a −2 EV)."
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
