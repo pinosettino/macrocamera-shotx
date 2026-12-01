@@ -87,7 +87,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val FLASH_SETTLE_MS = 700L   // attesa perché l'esposizione automatica si assesti sul valore ridotto
-private const val BUILD_TAG = "build 31 · flash Galaxy S9 (ALWAYS_FLASH + precapture + diagnostica FLASH_STATE)"
+private const val BUILD_TAG = "build 32 · modalità normale pulita + anti-sovraesposizione flash"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -1161,6 +1161,10 @@ class MainActivity : Activity() {
     }
 
     private fun focusLine(): String {
+        if (!macroOn) {
+            val gotStr = if (gotFocusD > 0f) " · misurato " + String.format(Locale.US, "%.1f", 100f / gotFocusD) + " cm" else ""
+            return "Fuoco: autofocus continuo (modalità normale)$gotStr"
+        }
         if (!manualFocus) return if (afModeOk) "Fuoco: autofocus a scatto singolo (tocca per mettere a fuoco)" else "Fuoco: autofocus"
         val req = if (focusD > 0f) 100f / focusD else 0f
         val got = if (gotFocusD > 0f) 100f / gotFocusD else 0f
@@ -1214,7 +1218,11 @@ class MainActivity : Activity() {
 
     private fun flashCutNow(): Float {
         if (flashCut >= 0f) return flashCut
-        val d = if (manualFocus && macroOn && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 0f
+        if (!macroOn) {
+            // In modalità normale il lampo diretto può bruciare anche a medie distanze: applichiamo una riduzione prudente
+            return 1.5f
+        }
+        val d = if (manualFocus && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 0f
         if (d <= 0f) return 0f
         return (2f * ln(0.3f * d) / ln(2f)).coerceIn(0f, 4f)
     }
@@ -1663,7 +1671,9 @@ class MainActivity : Activity() {
         if (!done && n < 15) {
             bg?.postDelayed({ waitAePrecapture(n + 1) }, 80L)
         } else {
-            fire()
+            // Diamo tempo all'AE di applicare la riduzione EV calcolata per il flash prima dello scatto
+            update()
+            bg?.postDelayed({ fire() }, 250L)
         }
     }
 
