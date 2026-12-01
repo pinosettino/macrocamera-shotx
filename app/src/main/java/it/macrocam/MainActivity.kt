@@ -88,7 +88,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val FLASH_SETTLE_MS = 700L   // attesa perché l'esposizione automatica si assesti sul valore ridotto
-private const val BUILD_TAG = "build 29 · flash vero con esposizione ridotta"
+private const val BUILD_TAG = "build 30 · flash Galaxy S9 (ALWAYS_FLASH + precapture + diagnostica FLASH_STATE)"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -510,6 +510,7 @@ class MainActivity : Activity() {
     private var manualOk = false
     private var wbOk = false
     private var awbLockOk = false
+    private var aeAlwaysFlashOk = false
     private var isoMin = 0
     private var isoMax = 0
     private var expMin = 0L
@@ -520,6 +521,8 @@ class MainActivity : Activity() {
     private var aeIdxMin = 0
     private var aeIdxMax = 0
     private var diag = ""
+    @Volatile private var lastFlashState = -1
+    @Volatile private var lastFlashStrategy = "nessuna"
 
     // ---- stato ----
     private var macroOn = true
@@ -612,7 +615,9 @@ class MainActivity : Activity() {
             crashF.delete()
             showingCrash = true
             val t = TextView(this)
-            t.text = "ERRORE DELL'ULTIMO AVVIO (fai uno screenshot e mandalo):\n\n" + txt.take(3500)
+            t.text = "ERRORE DELL'ULTIMO AVVIO (fai uno screenshot e mandalo):
+
+" + txt.take(3500)
             t.textSize = 11f
             t.setTextColor(Color.WHITE)
             t.setPadding(24, 48, 24, 24)
@@ -940,7 +945,6 @@ class MainActivity : Activity() {
         zoomOffR.run()
     }
 
-    /** Calcola un'unica dimensione del testo per le due righe in alto, così stanno sempre nello schermo. */
     /**
      * Telefoni senza ISO né bilanciamento del bianco manuali: si nascondono quei comandi e l'anteprima
      * occupa tutta la larghezza (le barre, semitrasparenti, la sormontano di poco).
@@ -1190,6 +1194,21 @@ class MainActivity : Activity() {
             String.format(Locale.US, "%.1f", got) + " cm" + (if (lim) "  ← limitato dal telefono" else "")
     }
 
+    private fun flashStateName(st: Int): String = when (st) {
+        CaptureResult.FLASH_STATE_UNAVAILABLE -> "UNAVAILABLE (non disponibile)"
+        CaptureResult.FLASH_STATE_CHARGING -> "CHARGING (in carica)"
+        CaptureResult.FLASH_STATE_READY -> "READY (pronto ma non scattato)"
+        CaptureResult.FLASH_STATE_FIRED -> "FIRED (scattato!)"
+        CaptureResult.FLASH_STATE_PARTIAL -> "PARTIAL (parziale)"
+        -1 -> "nessuno scatto ancora"
+        else -> "stato $st"
+    }
+
+    private fun flashLine(): String {
+        if (!flashOk) return "Flash LED: non presente"
+        return "Flash ultimo scatto: " + flashStateName(lastFlashState) + " · modo: " + lastFlashStrategy
+    }
+
     private var zoomHint = false
     @Volatile private var shotWasZoomed = false
 
@@ -1307,12 +1326,13 @@ class MainActivity : Activity() {
         update()
     }
 
-    /** Flash: acceso = il lampo parte allo scatto (AE normale + FLASH_MODE_SINGLE: è l'unico modo che parte su questo telefono). */
+    /** Flash: acceso = il lampo parte allo scatto. */
     private fun toggleFlash() {
         if (!flashOk) return
         flashOn = !flashOn
         prefs.edit().putBoolean("flash", flashOn).apply()
         applyLampFlash()
+        update()
     }
 
     private fun applyLampFlash() {
@@ -1379,6 +1399,8 @@ class MainActivity : Activity() {
         // CONTROL_AWB_LOCK_AVAILABLE esiste solo da Android 6 (API 23): su 5.1 darebbe NoSuchFieldError
         awbLockOk = if (Build.VERSION.SDK_INT >= 23) ch.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true else true
         aeLockOk = if (Build.VERSION.SDK_INT >= 23) ch.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true else true
+        aeAlwaysFlashOk = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+            ?.contains(CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH) == true
         ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoMin = it.lower; isoMax = it.upper }
         ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { expMin = it.lower; expMax = it.upper }
         aeStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
@@ -1394,11 +1416,15 @@ class MainActivity : Activity() {
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
             else -> "?"
         }
-        diag = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n" +
-            "Fotocamera principale ID $camId: Camera2 livello $lvl · ${jpeg.width}×${jpeg.height}\n" +
-            "Fuoco manuale: " + (if (manualFocus) "sì, minimo dichiarato " + String.format(Locale.US, "%.1f", 100f / minFocus) + " cm" else if (afModeOk) "NO (uso autofocus a scatto singolo)" else "NO (resta autofocus)") + "\n" +
-            "ISO manuale: " + (if (manualOk) "sì ($isoMin–$isoMax)" else "NO") + "  ·  bianco manuale: " + (if (wbOk) "sì" else "NO") + "\n" +
-            "Flash/lampada: " + (if (flashOk) "disponibili" else "NO (il telefono non ha il LED)")
+        diag = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
+" +
+            "Fotocamera principale ID $camId: Camera2 livello $lvl · ${jpeg.width}×${jpeg.height}
+" +
+            "Fuoco manuale: " + (if (manualFocus) "sì, minimo dichiarato " + String.format(Locale.US, "%.1f", 100f / minFocus) + " cm" else if (afModeOk) "NO (uso autofocus a scatto singolo)" else "NO (resta autofocus)") + "
+" +
+            "ISO manuale: " + (if (manualOk) "sì ($isoMin–$isoMax)" else "NO") + "  ·  bianco manuale: " + (if (wbOk) "sì" else "NO") + "
+" +
+            "Flash/lampada: " + (if (flashOk) "disponibili (ALWAYS_FLASH: ${if (aeAlwaysFlashOk) "sì" else "NO"})" else "NO (il telefono non ha il LED)")
 
         runOnUiThread {
             tv.setAspect(prev.height, prev.width)
@@ -1490,8 +1516,13 @@ class MainActivity : Activity() {
         } else {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
+        val wantFlashAe = flashOk && (flashOn || flashSeq) && !lampOn && isoVal == 0 && aeAlwaysFlashOk
         if (isoVal == 0) {
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(
+                CaptureRequest.CONTROL_AE_MODE,
+                if (wantFlashAe) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                else CameraMetadata.CONTROL_AE_MODE_ON
+            )
             val ev = exEv - (if (flashSeq) flashCutNow() else 0f)
             val idx = if (aeStep > 0f) (ev / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
@@ -1516,7 +1547,11 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
             if (wbLockBtn && awbLockOk) b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
-        if (flashOk && lampOn) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+        if (flashOk && lampOn) {
+            b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+        } else if (!wantFlashAe) {
+            b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+        }
         if (zoom && macroOn) b.set(CaptureRequest.SCALER_CROP_REGION, cropFor(zoomF))
     }
 
@@ -1626,15 +1661,64 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Scatto con flash: l'anteprima si porta all'esposizione ridotta (e si aspetta che l'esposizione automatica
-     * si assesti), poi parte lo scatto con FLASH_MODE_SINGLE. Con la lampada accesa il flash non serve.
+     * Scatto con flash:
+     * 1) Con ISO AUTO e CONTROL_AE_MODE_ON_ALWAYS_FLASH (Galaxy S9): avvia il precapture AE per far scattare
+     *    il pre-lampo/lampo di misurazione dell'HAL Samsung prima di TEMPLATE_STILL_CAPTURE.
+     * 2) Con ISO fisso (CONTROL_AE_MODE_OFF): non c'è precapture AE; si tenta FLASH_MODE_SINGLE diretto.
      */
     private fun preCapture() {
-        if (!(flashOk && flashOn && !lampOn)) { fire(); return }
+        if (!(flashOk && flashOn && !lampOn)) {
+            lastFlashStrategy = "spento"
+            fire()
+            return
+        }
         flashSeq = true
-        if (flashCutNow() <= 0.1f) { fire(); return }      // niente da ridurre: si scatta subito
-        update()
-        bg?.postDelayed({ fire() }, if (isoVal == 0) FLASH_SETTLE_MS else 150L)
+        if (isoVal == 0 && aeAlwaysFlashOk) {
+            lastFlashStrategy = "ALWAYS_FLASH + AE_PRECAPTURE"
+            triggerAePrecapture()
+        } else {
+            lastFlashStrategy = if (isoVal != 0) "ISO fisso + FLASH_MODE_SINGLE" else "FLASH_MODE_SINGLE"
+            if (flashCutNow() <= 0.1f) fire()
+            else {
+                update()
+                bg?.postDelayed({ fire() }, if (isoVal == 0) FLASH_SETTLE_MS else 150L)
+            }
+        }
+    }
+
+    private fun triggerAePrecapture() {
+        try {
+            val c = cam ?: run { fire(); return }
+            val s = session ?: run { fire(); return }
+            val ps = pSurface ?: run { fire(); return }
+            // Aggiorna la preview con CONTROL_AE_MODE_ON_ALWAYS_FLASH
+            val rep = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            rep.addTarget(ps)
+            fill(rep, zoomed)
+            s.setRepeatingRequest(rep.build(), prevCb, bg)
+
+            // Invia il trigger AE_PRECAPTURE_TRIGGER_START richiesto dai driver HAL Samsung/Camera2
+            val trig = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            trig.addTarget(ps)
+            fill(trig, zoomed)
+            trig.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            aeState = -1
+            s.capture(trig.build(), prevCb, bg)
+            bg?.postDelayed({ waitAePrecapture(0) }, 120L)
+        } catch (e: Exception) {
+            fire()
+        }
+    }
+
+    private fun waitAePrecapture(n: Int) {
+        val done = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+        if (!done && n < 15) {
+            bg?.postDelayed({ waitAePrecapture(n + 1) }, 80L)
+        } else {
+            fire()
+        }
     }
 
     /** Fine dello scatto con flash: l'anteprima torna all'esposizione normale. */
@@ -1652,12 +1736,24 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
-            if (flashSeq) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+            if (flashSeq) {
+                if (isoVal == 0 && aeAlwaysFlashOk) {
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                } else {
+                    b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+                }
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    val fst = res.get(CaptureResult.FLASH_STATE) ?: CaptureResult.FLASH_STATE_UNAVAILABLE
+                    lastFlashState = fst
+                    if (flashSeq && fst != CaptureResult.FLASH_STATE_FIRED) {
+                        val hint = if (isoVal != 0) " (su Galaxy S9 il flash richiede ISO AUTO)" else ""
+                        toast("Flash non scattato: ${flashStateName(fst)}$hint")
+                    }
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
                     endFlash()
                     restoreZoom()
@@ -1777,11 +1873,15 @@ class MainActivity : Activity() {
     /** Pannello in tempo reale nelle impostazioni: fuoco richiesto/applicato e, se attivo, il livello del rumore. */
     private fun refreshVoiceDiag() {
         val t = voiceDiagTv ?: return
-        val sb = StringBuilder(focusLine()).append("\n").append(zoomLine())
+        val sb = StringBuilder(focusLine()).append("
+").append(zoomLine()).append("
+").append(flashLine())
         if (vmode == 2) {
             val lvl = ((nLevel / max(1f, nThr)) * 10f).roundToInt().coerceIn(0, 10)
-            sb.append("\nRumore: ").append("█".repeat(lvl)).append("░".repeat(10 - lvl)).append("  (pieno = scatta)")
-            sb.append("\nSoglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append(" · scatti ").append(nHits)
+            sb.append("
+Rumore: ").append("█".repeat(lvl)).append("░".repeat(10 - lvl)).append("  (pieno = scatta)")
+            sb.append("
+Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append(" · scatti ").append(nHits)
         }
         t.text = sb.toString()
     }
@@ -1918,7 +2018,8 @@ class MainActivity : Activity() {
             box.addView(label("DISTANZA MINIMA DI FUOCO (× QUELLA DICHIARATA DAL TELEFONO)"))
             val base = if (minFocus > 1f) 100f / minFocus else 0f
             val names = arrayOf("1.0×", "0.7×", "0.55×")
-            fun mb(i: Int) = btn(names[i] + (if (base > 0f) "\n" + fmtCm(base * MULS[i], false) + " cm" else ""), minMul == MULS[i]) { setMinMul(i) }
+            fun mb(i: Int) = btn(names[i] + (if (base > 0f) "
+" + fmtCm(base * MULS[i], false) + " cm" else ""), minMul == MULS[i]) { setMinMul(i) }
             box.addView(row(mb(0), mb(1), mb(2)))
             box.addView(TextView(this).apply {
                 text = "Alcuni telefoni (es. Galaxy S9) vanno oltre il valore dichiarato, altri lo limitano: controlla la riga «Fuoco»."
@@ -1949,8 +2050,10 @@ class MainActivity : Activity() {
             fillSettings(box)
         }
         box.addView(row(
-            btn("Mostra intera\n(con bande)", !coverFit) { setFit(false) },
-            btn("Adatta alla finestra\n(taglia i bordi)", coverFit) { setFit(true) }
+            btn("Mostra intera
+(con bande)", !coverFit) { setFit(false) },
+            btn("Adatta alla finestra
+(taglia i bordi)", coverFit) { setFit(true) }
         ))
 
         box.addView(label("SCATTO A RUMORE VOCALE"))
@@ -1980,7 +2083,8 @@ class MainActivity : Activity() {
 
         box.addView(TextView(this).apply {
             val vn = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
-            text = "Macrocamera by Pino Settino\nversione " + vn + " · " + BUILD_TAG
+            text = "Macrocamera by Pino Settino
+versione " + vn + " · " + BUILD_TAG
             setTextColor(0xFF8A8A90.toInt()); textSize = 12f; gravity = Gravity.CENTER
             setPadding(0, dp(18), 0, dp(6))
         }, LinearLayout.LayoutParams(MP, WC))
