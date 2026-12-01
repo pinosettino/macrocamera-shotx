@@ -87,7 +87,7 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
-private const val BUILD_TAG = "build 24 · lampada e flash"
+private const val BUILD_TAG = "build 25 · flash vero"
 private const val FLASH_PRE_MS = 450L   // attesa tra accensione del LED e scatto con il flash
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
@@ -545,7 +545,9 @@ class MainActivity : Activity() {
     @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
     @Volatile private var flashCut = -1f       // EV tolti durante lo scatto con flash: -1 = automatico (in base alla distanza), 0..3 = fisso
-    @Volatile private var flashTorch = false   // durante uno scatto con flash: LED acceso in modalità torcia
+    @Volatile private var flashTorch = false   // durante uno scatto con flash: LED acceso in modalità torcia (solo macro / ISO manuale)
+    @Volatile private var flashReal = false    // durante uno scatto con flash: flash vero, dosato dall'esposizione automatica del telefono
+    private var aeAlwaysFlashOk = false        // il telefono supporta CONTROL_AE_MODE_ON_ALWAYS_FLASH
 
     private lateinit var promptTxt: TextView
 
@@ -668,6 +670,7 @@ class MainActivity : Activity() {
         if (exLock) { exLock = false; applyExLock() }
         lampOn = false
         flashTorch = false
+        flashReal = false
         applyLampFlash()
         closeCamera()
         bgT?.quitSafely()
@@ -1396,6 +1399,8 @@ class MainActivity : Activity() {
             aeMin = it.lower * aeStep; aeMax = it.upper * aeStep
         }
         flashOk = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        aeAlwaysFlashOk = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+            ?.contains(CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH) == true
         val lvl = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
@@ -1407,7 +1412,7 @@ class MainActivity : Activity() {
             "Fotocamera principale ID $camId: Camera2 livello $lvl · ${jpeg.width}×${jpeg.height}\n" +
             "Fuoco manuale: " + (if (manualFocus) "sì, minimo dichiarato " + String.format(Locale.US, "%.1f", 100f / minFocus) + " cm" else if (afModeOk) "NO (uso autofocus a scatto singolo)" else "NO (resta autofocus)") + "\n" +
             "ISO manuale: " + (if (manualOk) "sì ($isoMin–$isoMax)" else "NO") + "  ·  bianco manuale: " + (if (wbOk) "sì" else "NO") + "\n" +
-            "Flash/lampada: " + (if (flashOk) "disponibili" else "NO (il telefono non ha il LED)")
+            "Flash/lampada: " + (if (flashOk) "disponibili" + (if (aeAlwaysFlashOk) " · flash vero sì" else " · flash vero NO (uso la torcia)") else "NO (il telefono non ha il LED)")
 
         runOnUiThread {
             tv.setAspect(prev.height, prev.width)
@@ -1500,7 +1505,9 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
         if (isoVal == 0) {
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            // flash vero: l'esposizione automatica dosa l'impulso del LED (con ISO manuale non può farlo)
+            b.set(CaptureRequest.CONTROL_AE_MODE,
+                if (flashReal) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CameraMetadata.CONTROL_AE_MODE_ON)
             val ev = exEv - (if (flashTorch) flashCutNow() else 0f)
             val idx = if (aeStep > 0f) (ev / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax) else 0
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
@@ -1629,12 +1636,19 @@ class MainActivity : Activity() {
         // flash: si accende il LED (torcia) e si aspetta che luce ed esposizione si assestino, poi si scatta
         var wait = if (shotWasZoomed) 300L else 0L
         val useFlash = flashOk && flashOn && !lampOn
-        if (useFlash) { flashTorch = true; update() }
+        if (useFlash) {
+            // flash vero (impulso forte dosato dal telefono) fuori dalla macro con ISO automatico;
+            // in macro o con ISO manuale resta la torcia con riduzione dell'esposizione
+            if (aeAlwaysFlashOk && !macroOn && isoVal == 0) flashReal = true else flashTorch = true
+            update()
+        }
         bg?.postDelayed({ if (useFlash) flashSettle() else focusThenFire() }, wait)
     }
 
     /**
-     * Scatto con flash: con il LED appena acceso l'esposizione automatica è ancora tarata sul buio e brucia la foto.
+     * Scatto con flash: la precattura fa partire il pre-flash (flash vero) o fa convergere l'esposizione sulla luce
+     * della torcia (macro). Prima era sempre e solo la torcia, che non dà l'impulso forte del flash vero.
+     * Il vecchio commento: con il LED appena acceso l'esposizione automatica è ancora tarata sul buio e brucia la foto.
      * Si lancia la precattura (fa convergere l'esposizione sulla nuova luce) e si aspetta che finisca.
      * Con ISO manuale l'esposizione è fissa: basta una breve attesa.
      */
@@ -1666,8 +1680,9 @@ class MainActivity : Activity() {
 
     /** Fine dello scatto con flash: il LED si spegne (se la lampada non è accesa). */
     private fun endFlash() {
-        if (!flashTorch) return
+        if (!flashTorch && !flashReal) return
         flashTorch = false
+        flashReal = false
         update()
     }
 
