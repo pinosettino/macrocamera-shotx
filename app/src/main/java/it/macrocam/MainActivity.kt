@@ -1223,9 +1223,19 @@ class MainActivity : Activity() {
      * con 1/d², quindi dai 30 cm in giù si toglie 2·log2(30 cm / distanza) EV (al massimo 4).
      */
     private fun flashCutNow(): Float {
+        if (!macroOn) return 0f          // fuori dalla macro il flash non va toccato
         if (flashCut >= 0f) return flashCut
         val d = if (manualFocus && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 3f   // diottrie
         return (2f * ln(0.3f * d) / ln(2f)).coerceIn(0f, 4f)
+    }
+
+    /** Parte della riduzione che la compensazione di esposizione del telefono non riesce a dare (di solito oltre −2 EV). */
+    private fun flashExtraEv(): Float {
+        val cut = flashCutNow()
+        if (cut <= 0f || aeStep <= 0f) return cut
+        val i0 = (exEv / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax)
+        val i1 = ((exEv - cut) / aeStep).roundToInt().coerceIn(aeIdxMin, aeIdxMax)
+        return (cut - (i0 - i1) * aeStep).coerceAtLeast(0f)
     }
 
     private fun curTimeNs(): Long {
@@ -1673,6 +1683,23 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
+            if (flashTorch && isoVal == 0 && manualOk && expSeen && isoSeen) {
+                // flash in macro con ISO automatico: l'esposizione scelta dal telefono (già a luce LED) viene
+                // ridotta davvero di quanto la compensazione non riesce a fare, riducendo tempo (e ISO se serve)
+                val extra = flashExtraEv()
+                if (extra > 0.2f) {
+                    var t = lastExp / 2.0.pow(extra.toDouble())
+                    var iso = lastIso
+                    if (expMax > expMin && t < expMin) {
+                        val r = expMin / t
+                        t = expMin.toDouble()
+                        iso = (iso / r).toInt().coerceAtLeast(isoMin)
+                    }
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, t.toLong())
+                }
+            }
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
@@ -1954,9 +1981,9 @@ class MainActivity : Activity() {
                 fillSettings(box)
             }
             box.addView(row(fb(-1), fb(0)))
-            box.addView(row(fb(1), fb(2), fb(3)))
+            box.addView(row(fb(1), fb(2), fb(3), fb(4)))
             box.addView(TextView(this).apply {
-                text = "Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV). Gli altri valori sono fissi. Vale solo per lo scatto con flash, non per la lampada. In esposizione automatica il telefono può limitare la riduzione (di solito a −2 EV)."
+                text = "Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV). Gli altri valori sono fissi (fino a −4 EV). Vale solo per lo scatto con flash, non per la lampada. In esposizione automatica il telefono può limitare la riduzione (di solito a −2 EV)."
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
             })
         }
