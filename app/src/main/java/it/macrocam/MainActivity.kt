@@ -548,7 +548,7 @@ class MainActivity : Activity() {
     @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
     @Volatile private var flashSeq = false     // scatto con flash in corso
-    @Volatile private var flashCut = -1f       // EV tolti all'esposizione dello scatto con flash: -1 = automatico (distanza di fuoco), 0..4 = fisso
+    @Volatile private var flashCut = 0f       // EV tolti all'esposizione dello scatto con flash: -1 = automatico (distanza di fuoco), 0..4 = fisso
     private var flashMode = 0                  // 0 = flash vero (impulso del LED), 1 = torcia (luce continua durante lo scatto)
     @Volatile private var flashTorchSeq = false   // lo scatto con flash in corso usa la torcia invece dell'impulso
     @Volatile private var precapPhase = 0      // misura preliminare: 0 inattiva, 1 attendo che parta, 2 attendo che finisca
