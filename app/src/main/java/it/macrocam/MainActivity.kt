@@ -87,7 +87,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val FLASH_SETTLE_MS = 700L   // attesa perché l'esposizione automatica si assesti sul valore ridotto
-private const val BUILD_TAG = "build 32 · modalità normale pulita + anti-sovraesposizione flash"
+private const val BUILD_TAG = "build 33 · AF su scatto normale + anti-sbiancamento flash"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -1162,8 +1162,11 @@ class MainActivity : Activity() {
 
     private fun focusLine(): String {
         if (!macroOn) {
-            val gotStr = if (gotFocusD > 0f) " · misurato " + String.format(Locale.US, "%.1f", 100f / gotFocusD) + " cm" else ""
-            return "Fuoco: autofocus continuo (modalità normale)$gotStr"
+            val gotStr = if (gotFocusD > 0.01f) {
+                " · misurato " + String.format(Locale.US, "%.1f", 100f / gotFocusD) +
+                    " cm (" + String.format(Locale.US, "%.2f", gotFocusD) + "D)"
+            } else " · distanza non letta"
+            return "Fuoco: AF normale (stato $afState)$gotStr"
         }
         if (!manualFocus) return if (afModeOk) "Fuoco: autofocus a scatto singolo (tocca per mettere a fuoco)" else "Fuoco: autofocus"
         val req = if (focusD > 0f) 100f / focusD else 0f
@@ -1219,8 +1222,10 @@ class MainActivity : Activity() {
     private fun flashCutNow(): Float {
         if (flashCut >= 0f) return flashCut
         if (!macroOn) {
-            // In modalità normale il lampo diretto può bruciare anche a medie distanze: applichiamo una riduzione prudente
-            return 1.5f
+            // In modalità normale, man mano che ci si avvicina (gotFocusD sale, es. da 0.25D a 1.0D+),
+            // riduciamo maggiormente l'esposizione per evitare che il lampo sbianca la foto.
+            val d = if (gotFocusD > 0.05f) gotFocusD else 0.8f
+            return (1.5f + 2.0f * ln(max(0.5f, d / 0.25f)) / ln(2f)).coerceIn(1.5f, 4.0f)
         }
         val d = if (manualFocus && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 0f
         if (d <= 0f) return 0f
@@ -1614,6 +1619,26 @@ class MainActivity : Activity() {
             updateReticle()
             update()
         }
+        if (!macroOn && afModeOk) {
+            bg?.post {
+                try {
+                    val s = session
+                    val c = cam
+                    val ps = pSurface
+                    if (s != null && c != null && ps != null) {
+                        val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                        b.addTarget(ps)
+                        fill(b, false)
+                        b.set(CaptureRequest.CONTROL_AF_MODE, afModeVal)
+                        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                        afState = -1
+                        s.capture(b.build(), prevCb, bg)
+                    }
+                } catch (_: Exception) {}
+            }
+            bg?.postDelayed({ waitAf(0) }, 350L)
+            return
+        }
         val wait = if (shotWasZoomed) 300L else 0L
         bg?.postDelayed({ focusThenFire() }, wait)
     }
@@ -1629,16 +1654,15 @@ class MainActivity : Activity() {
             return
         }
         flashSeq = true
-        if (isoVal == 0 && aeAlwaysFlashOk) {
+        if (isoVal == 0 && aeAlwaysFlashOk && macroOn) {
             lastFlashStrategy = "ALWAYS_FLASH + AE_PRECAPTURE"
             triggerAePrecapture()
         } else {
-            lastFlashStrategy = if (isoVal != 0) "ISO fisso + FLASH_MODE_SINGLE" else "FLASH_MODE_SINGLE"
-            if (flashCutNow() <= 0.1f) fire()
-            else {
-                update()
-                bg?.postDelayed({ fire() }, if (isoVal == 0) FLASH_SETTLE_MS else 150L)
-            }
+            lastFlashStrategy = if (!macroOn) "NORMALE + AE_ON + EV_CUT + SINGLE"
+                else if (isoVal != 0) "ISO fisso + FLASH_MODE_SINGLE"
+                else "FLASH_MODE_SINGLE"
+            update()
+            bg?.postDelayed({ fire() }, if (isoVal == 0) FLASH_SETTLE_MS else 200L)
         }
     }
 
@@ -1692,9 +1716,10 @@ class MainActivity : Activity() {
             b.addTarget(rd.surface)
             fill(b, false)
             if (flashSeq) {
-                if (isoVal == 0 && aeAlwaysFlashOk) {
+                if (isoVal == 0 && aeAlwaysFlashOk && macroOn) {
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
                 } else {
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
                 }
             }
