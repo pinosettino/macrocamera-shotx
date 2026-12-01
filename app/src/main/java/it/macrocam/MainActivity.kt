@@ -50,7 +50,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Size
@@ -88,7 +87,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val FLASH_SETTLE_MS = 700L   // attesa perché l'esposizione automatica si assesti sul valore ridotto
-private const val BUILD_TAG = "build 30 · flash Galaxy S9 (ALWAYS_FLASH + precapture + diagnostica FLASH_STATE)"
+private const val BUILD_TAG = "build 31 · flash Galaxy S9 (ALWAYS_FLASH + precapture + diagnostica FLASH_STATE)"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -600,8 +599,8 @@ class MainActivity : Activity() {
     private val hidePrompt = Runnable { promptV.visibility = View.GONE }
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
     private fun dpf(v: Float): Float = v * resources.displayMetrics.density
-    private fun dpf(v: Int): Float = v * resources.displayMetrics.density    
-    
+    private fun dpf(v: Int): Float = v * resources.displayMetrics.density
+
     // =====================================================================
     // Ciclo di vita
     // =====================================================================
@@ -615,9 +614,7 @@ class MainActivity : Activity() {
             crashF.delete()
             showingCrash = true
             val t = TextView(this)
-            t.text = "ERRORE DELL'ULTIMO AVVIO (fai uno screenshot e mandalo):
-
-" + txt.take(3500)
+            t.text = "ERRORE DELL'ULTIMO AVVIO (fai uno screenshot e mandalo):\n\n" + txt.take(3500)
             t.textSize = 11f
             t.setTextColor(Color.WHITE)
             t.setPadding(24, 48, 24, 24)
@@ -633,12 +630,11 @@ class MainActivity : Activity() {
             System.exit(10)
         }
         prefs = getSharedPreferences("macro", MODE_PRIVATE)
-        // Build 23: nuovi valori predefiniti, applicati una sola volta anche se c'erano scelte già salvate
         if (!prefs.getBoolean("defaults23", false)) {
             prefs.edit()
-                .putInt("minf", 2)            // distanza minima 0.55× (5.5 cm su un minimo dichiarato di 10 cm)
-                .putInt("fit", 1)             // anteprima adatta alla finestra
-                .putInt("vmode", 0)           // rumore vocale spento
+                .putInt("minf", 2)
+                .putInt("fit", 1)
+                .putInt("vmode", 0)
                 .putBoolean("defaults23", true)
                 .apply()
         }
@@ -681,8 +677,6 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
-    // Su Android 5.x (API 22) i permessi si concedono all'installazione e queste API non esistono:
-    // chiamarle direttamente causa NoSuchMethodError e crash immediato.
     private fun has(p: String): Boolean =
         Build.VERSION.SDK_INT < 23 || checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
@@ -728,7 +722,6 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
 
-        // --- riga 1: impostazioni, ISO, MACRO, tempo ---
         val hdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -767,7 +760,6 @@ class MainActivity : Activity() {
         hdr.addView(tvTime, LinearLayout.LayoutParams(0, WC, 1f))
         root.addView(hdr, LinearLayout.LayoutParams(MP, WC))
 
-        // --- riga 2: bilanciamento del bianco ---
         val wrow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -779,7 +771,6 @@ class MainActivity : Activity() {
         tvLock = chip("BLOCCATO").apply { setOnClickListener { toggleWbLock() } }
         topChips.add(tvLock)
         wrow.addView(tvLock, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(8) })
-        // lampada (LED fisso) e flash (LED allo scatto): icone gialle = attivo, bianche = spento
         fun icon(desc: String, click: () -> Unit) = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(6), dp(6), dp(6), dp(6))
@@ -794,7 +785,6 @@ class MainActivity : Activity() {
         wrowV = wrow
         root.addView(wrow, LinearLayout.LayoutParams(MP, WC))
 
-        // --- area anteprima ---
         stage = Stage(this).apply { clipChildren = false; setBackgroundColor(Color.BLACK); grab = { e -> windowHit(e) } }
         tv = AutoTex(this)
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -810,7 +800,6 @@ class MainActivity : Activity() {
         stage.addView(tv, FrameLayout.LayoutParams(MP, MP, Gravity.CENTER))
         tv.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> ui.post { fitSliders() } }
 
-        // senza zoom: si tocca o si trascina per spostare la finestra; con lo zoom attivo: un tocco lo toglie
         var downZoomed = false
         var dx0 = 0f
         var dy0 = 0f
@@ -827,7 +816,6 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_UP -> {
                     if (downZoomed && zoomed && abs(e.x - dx0) < dpf(24) && abs(e.y - dy0) < dpf(24)) {
                         if (afAssist) {
-                            // autofocus macro: un tocco mette a fuoco restando in zoom, due tocchi tolgono lo zoom
                             val n = System.currentTimeMillis()
                             if (n - lastStageTap < 450) { lastStageTap = 0L; zoomOffR.run() }
                             else { lastStageTap = n; triggerAf() }
@@ -887,7 +875,6 @@ class MainActivity : Activity() {
 
         root.addView(stage, LinearLayout.LayoutParams(MP, 0, 1f))
 
-        // --- barra bassa: miniatura, triangoli, scatto ---
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -896,8 +883,8 @@ class MainActivity : Activity() {
         val pile = FrameLayout(this)
         val back = View(this).apply {
             rotation = -9f
-            translationX = dpf(1.5f)     // 1.5 dp verso destra
-            translationY = -dpf(1.5f)    // 1.5 dp verso l'alto (Y negativa = su)
+            translationX = dpf(1.5f)
+            translationY = -dpf(1.5f)
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(0xFF0B0B0B.toInt()); setStroke(dp(2), Color.WHITE) }
         }
         pile.addView(back, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.BOTTOM or Gravity.START))
@@ -945,15 +932,11 @@ class MainActivity : Activity() {
         zoomOffR.run()
     }
 
-    /**
-     * Telefoni senza ISO né bilanciamento del bianco manuali: si nascondono quei comandi e l'anteprima
-     * occupa tutta la larghezza (le barre, semitrasparenti, la sormontano di poco).
-     */
     private fun applyCompact() {
         val c = !manualOk && !wbOk
         val vis = if (c) View.GONE else View.VISIBLE
         for (t in isoBtns) t.visibility = vis
-        if (topChips.isNotEmpty()) topChips[0].visibility = vis      // etichetta «ISO:»
+        if (topChips.isNotEmpty()) topChips[0].visibility = vis
         wb.visibility = vis
         tvLock.visibility = vis
         wrowV.visibility = if (!c || flashOk) View.VISIBLE else View.GONE
@@ -977,7 +960,6 @@ class MainActivity : Activity() {
         fitHeader()
     }
 
-    /** Anteprima: intera (con bande grigie) oppure adattata alla finestra del layout (taglia i bordi). */
     private fun applyFit() {
         tv.cover = coverFit
         reticle.cover = coverFit
@@ -1017,7 +999,6 @@ class MainActivity : Activity() {
     private var insL = 0
     private var insR = 0
 
-    /** Tiene gli slider dentro l'immagine quando questa è più piccola dell'area disponibile. */
     private fun fitSliders() {
         if (!::tv.isInitialized || !::stage.isInitialized || tv.width <= 0 || stage.width <= 0) return
         val t = max(0, tv.top)
@@ -1070,7 +1051,6 @@ class MainActivity : Activity() {
         reticle.invalidate()
     }
 
-    /** Tiene la finestra dentro l'immagine. */
     private fun clampP() {
         val h = 0.5f / zoomF
         P.x = P.x.coerceIn(h, 1f - h)
@@ -1080,7 +1060,6 @@ class MainActivity : Activity() {
     private var offX = 0f
     private var offY = 0f
 
-    /** true se il tocco cade sulla finestra mobile (con un po' di margine). */
     private fun windowHit(e: MotionEvent): Boolean {
         if (zoomed || !macroOn || !::tv.isInitialized || tv.width <= 0 || tv.height <= 0) return false
         val cx = tv.left + P.x * tv.width
@@ -1090,7 +1069,6 @@ class MainActivity : Activity() {
         return abs(e.x - cx) <= hw && abs(e.y - cy) <= hh
     }
 
-    /** Se si afferra la finestra, la si sposta senza farla saltare; altrimenti salta dove si tocca. */
     private fun grabOffset(e: MotionEvent) {
         if (tv.width <= 0 || tv.height <= 0) return
         if (windowHit(e)) {
@@ -1144,7 +1122,6 @@ class MainActivity : Activity() {
         update()
     }
 
-    /** Scrive ai due estremi dello slider i valori in cm della scala in uso. */
     private fun updateEnds() {
         if (!manualFocus) {
             sl.topText = ""
@@ -1156,7 +1133,6 @@ class MainActivity : Activity() {
         sl.invalidate()
     }
 
-    /** Pallino: passa l'ingrandimento da 5× a 10× (o al massimo del telefono) e viceversa. */
     private fun toggleBig() {
         big = !big
         sl.dotOn = big
@@ -1165,7 +1141,6 @@ class MainActivity : Activity() {
         update()
     }
 
-    /** Cambia il moltiplicatore della distanza minima mantenendo il fuoco dov'è. */
     private fun setMinMul(i: Int) {
         val d = if (focusD > 0f) focusD else 1f
         minMul = MULS[i]
@@ -1237,14 +1212,9 @@ class MainActivity : Activity() {
         update()
     }
 
-    /**
-     * Il lampo parte senza che il telefono ne tenga conto nell'esposizione, quindi la foto viene troppo chiara.
-     * Si scurisce l'esposizione dello scatto. In automatico segue la distanza di fuoco: la luce del LED cresce
-     * con 1/d², quindi dai 30 cm in giù si toglie 2·log2(30 cm / distanza) EV (da 0 a 4); a distanze maggiori 0.
-     */
     private fun flashCutNow(): Float {
         if (flashCut >= 0f) return flashCut
-        val d = if (manualFocus && macroOn && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 0f   // diottrie
+        val d = if (manualFocus && macroOn && focusD > 0f) focusD else if (gotFocusD > 0f) gotFocusD else 0f
         if (d <= 0f) return 0f
         return (2f * ln(0.3f * d) / ln(2f)).coerceIn(0f, 4f)
     }
@@ -1295,13 +1265,11 @@ class MainActivity : Activity() {
         tvWbc.setTextColor(if (wbLockBtn) GREEN else Color.WHITE)
     }
 
-    /** BLOCCATO: bianco = automatico, verde = bloccato (o regolato a mano). Un tocco alterna; sbloccando si torna all'automatico. */
     private fun toggleWbLock() {
         val locked = wbLockBtn || wbShift != 0f
         if (locked) wbAuto() else { wbLockBtn = true; updateWbUi(); update() }
     }
 
-    /** Un tocco sulla manopola dell'esposizione: bianco = libera, verde = bloccata. */
     private fun toggleExLock() {
         if (!exLock && isoVal == 0 && !aeLockOk) {
             toast("Questo telefono non permette di bloccare l'esposizione")
@@ -1318,7 +1286,6 @@ class MainActivity : Activity() {
         ex.invalidate()
     }
 
-    /** Lampada: LED acceso fisso nell'anteprima (e nello scatto). */
     private fun toggleLamp() {
         if (!flashOk) return
         lampOn = !lampOn
@@ -1326,7 +1293,6 @@ class MainActivity : Activity() {
         update()
     }
 
-    /** Flash: acceso = il lampo parte allo scatto. */
     private fun toggleFlash() {
         if (!flashOk) return
         flashOn = !flashOn
@@ -1396,7 +1362,6 @@ class MainActivity : Activity() {
         val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
         manualOk = caps?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
         wbOk = caps?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING) == true
-        // CONTROL_AWB_LOCK_AVAILABLE esiste solo da Android 6 (API 23): su 5.1 darebbe NoSuchFieldError
         awbLockOk = if (Build.VERSION.SDK_INT >= 23) ch.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true else true
         aeLockOk = if (Build.VERSION.SDK_INT >= 23) ch.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true else true
         aeAlwaysFlashOk = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
@@ -1416,14 +1381,10 @@ class MainActivity : Activity() {
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
             else -> "?"
         }
-        diag = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
-" +
-            "Fotocamera principale ID $camId: Camera2 livello $lvl · ${jpeg.width}×${jpeg.height}
-" +
-            "Fuoco manuale: " + (if (manualFocus) "sì, minimo dichiarato " + String.format(Locale.US, "%.1f", 100f / minFocus) + " cm" else if (afModeOk) "NO (uso autofocus a scatto singolo)" else "NO (resta autofocus)") + "
-" +
-            "ISO manuale: " + (if (manualOk) "sì ($isoMin–$isoMax)" else "NO") + "  ·  bianco manuale: " + (if (wbOk) "sì" else "NO") + "
-" +
+        diag = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n" +
+            "Fotocamera principale ID $camId: Camera2 livello $lvl · ${jpeg.width}×${jpeg.height}\n" +
+            "Fuoco manuale: " + (if (manualFocus) "sì, minimo dichiarato " + String.format(Locale.US, "%.1f", 100f / minFocus) + " cm" else if (afModeOk) "NO (uso autofocus a scatto singolo)" else "NO (resta autofocus)") + "\n" +
+            "ISO manuale: " + (if (manualOk) "sì ($isoMin–$isoMax)" else "NO") + "  ·  bianco manuale: " + (if (wbOk) "sì" else "NO") + "\n" +
             "Flash/lampada: " + (if (flashOk) "disponibili (ALWAYS_FLASH: ${if (aeAlwaysFlashOk) "sì" else "NO"})" else "NO (il telefono non ha il LED)")
 
         runOnUiThread {
@@ -1481,7 +1442,6 @@ class MainActivity : Activity() {
         creating = false
     }
 
-    // coordinate dello schermo (0..1) -> coordinate normalizzate del sensore
     private fun toSensor(dx: Float, dy: Float): Pair<Float, Float> = when (sensorOri) {
         90 -> Pair(dy, 1f - dx)
         180 -> Pair(1f - dx, 1f - dy)
@@ -1532,7 +1492,6 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, curTimeNs())
         }
-        // bilanciamento del bianco
         val g = baseG
         val t = baseT
         if (wbOk && wbShift != 0f && g != null && t != null) {
@@ -1576,7 +1535,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Lancia una messa a fuoco singola (usata solo dall'autofocus macro). */
     private fun triggerAf() {
         val h = bg ?: return
         h.post {
@@ -1596,10 +1554,8 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Prima dello scatto: mette a fuoco e aspetta l'esito (max circa 2,5 s), poi scatta. */
     private fun focusThenFire() {
         if (!afAssist) { waitLens(0); return }
-        // già a fuoco (tocco precedente): non rilanciare l'autofocus, rischia di perdere il fuoco appena preso
         if (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && !shotWasZoomed) { waitLens(0); return }
         triggerAf()
         bg?.postDelayed({ waitAf(0) }, 400)
@@ -1645,8 +1601,6 @@ class MainActivity : Activity() {
         flashV.alpha = 0.7f
         flashV.animate().alpha(0f).setDuration(250).start()
         if (afAssist && zoomed) {
-            // con lo zoom attivo lo scatto è a campo intero e il driver rifocalizza: si scatta nelle stesse condizioni
-            // in cui senza zoom la foto è nitida (fuori zoom, fuoco preso sul punto della finestra)
             shotWasZoomed = true
             zoomed = false
             updateReticle()
@@ -1660,12 +1614,6 @@ class MainActivity : Activity() {
         if (lensMoving && n < 10) bg?.postDelayed({ waitLens(n + 1) }, 80) else preCapture()
     }
 
-    /**
-     * Scatto con flash:
-     * 1) Con ISO AUTO e CONTROL_AE_MODE_ON_ALWAYS_FLASH (Galaxy S9): avvia il precapture AE per far scattare
-     *    il pre-lampo/lampo di misurazione dell'HAL Samsung prima di TEMPLATE_STILL_CAPTURE.
-     * 2) Con ISO fisso (CONTROL_AE_MODE_OFF): non c'è precapture AE; si tenta FLASH_MODE_SINGLE diretto.
-     */
     private fun preCapture() {
         if (!(flashOk && flashOn && !lampOn)) {
             lastFlashStrategy = "spento"
@@ -1691,13 +1639,11 @@ class MainActivity : Activity() {
             val c = cam ?: run { fire(); return }
             val s = session ?: run { fire(); return }
             val ps = pSurface ?: run { fire(); return }
-            // Aggiorna la preview con CONTROL_AE_MODE_ON_ALWAYS_FLASH
             val rep = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             rep.addTarget(ps)
             fill(rep, zoomed)
             s.setRepeatingRequest(rep.build(), prevCb, bg)
 
-            // Invia il trigger AE_PRECAPTURE_TRIGGER_START richiesto dai driver HAL Samsung/Camera2
             val trig = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             trig.addTarget(ps)
             fill(trig, zoomed)
@@ -1721,7 +1667,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Fine dello scatto con flash: l'anteprima torna all'esposizione normale. */
     private fun endFlash() {
         if (!flashSeq) return
         flashSeq = false
@@ -1868,20 +1813,15 @@ class MainActivity : Activity() {
     }
 
     // =====================================================================
-    // Scatto vocale: di' «clic»
+    // Scatto vocale
     // =====================================================================
-    /** Pannello in tempo reale nelle impostazioni: fuoco richiesto/applicato e, se attivo, il livello del rumore. */
     private fun refreshVoiceDiag() {
         val t = voiceDiagTv ?: return
-        val sb = StringBuilder(focusLine()).append("
-").append(zoomLine()).append("
-").append(flashLine())
+        val sb = StringBuilder(focusLine()).append("\n").append(zoomLine()).append("\n").append(flashLine())
         if (vmode == 2) {
             val lvl = ((nLevel / max(1f, nThr)) * 10f).roundToInt().coerceIn(0, 10)
-            sb.append("
-Rumore: ").append("█".repeat(lvl)).append("░".repeat(10 - lvl)).append("  (pieno = scatta)")
-            sb.append("
-Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append(" · scatti ").append(nHits)
+            sb.append("\nRumore: ").append("█".repeat(lvl)).append("░".repeat(10 - lvl)).append("  (pieno = scatta)")
+            sb.append("\nSoglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append(" · scatti ").append(nHits)
         }
         t.text = sb.toString()
     }
@@ -1902,7 +1842,6 @@ Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append
         stopNoise()
     }
 
-    /** Scatto a rumore: parte appena un suono netto supera il rumore di fondo (molto più rapido della parola). */
     @SuppressLint("MissingPermission")
     private fun startNoise() {
         if (!noiseOn || noiseRun) return
@@ -1925,7 +1864,7 @@ Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append
         noiseRun = true
         r.startRecording()
         noiseThread = Thread {
-            val buf = ShortArray(rate / 50)   // finestre da 20 ms
+            val buf = ShortArray(rate / 50)
             var base = 0f
             var warm = 0
             var cool = 0L
@@ -2018,8 +1957,7 @@ Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append
             box.addView(label("DISTANZA MINIMA DI FUOCO (× QUELLA DICHIARATA DAL TELEFONO)"))
             val base = if (minFocus > 1f) 100f / minFocus else 0f
             val names = arrayOf("1.0×", "0.7×", "0.55×")
-            fun mb(i: Int) = btn(names[i] + (if (base > 0f) "
-" + fmtCm(base * MULS[i], false) + " cm" else ""), minMul == MULS[i]) { setMinMul(i) }
+            fun mb(i: Int) = btn(names[i] + (if (base > 0f) "\n" + fmtCm(base * MULS[i], false) + " cm" else ""), minMul == MULS[i]) { setMinMul(i) }
             box.addView(row(mb(0), mb(1), mb(2)))
             box.addView(TextView(this).apply {
                 text = "Alcuni telefoni (es. Galaxy S9) vanno oltre il valore dichiarato, altri lo limitano: controlla la riga «Fuoco»."
@@ -2050,10 +1988,8 @@ Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append
             fillSettings(box)
         }
         box.addView(row(
-            btn("Mostra intera
-(con bande)", !coverFit) { setFit(false) },
-            btn("Adatta alla finestra
-(taglia i bordi)", coverFit) { setFit(true) }
+            btn("Mostra intera\n(con bande)", !coverFit) { setFit(false) },
+            btn("Adatta alla finestra\n(taglia i bordi)", coverFit) { setFit(true) }
         ))
 
         box.addView(label("SCATTO A RUMORE VOCALE"))
@@ -2083,8 +2019,7 @@ Soglia ").append(nThr.toInt()).append(" · fondo ").append(nBase.toInt()).append
 
         box.addView(TextView(this).apply {
             val vn = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
-            text = "Macrocamera by Pino Settino
-versione " + vn + " · " + BUILD_TAG
+            text = "Macrocamera by Pino Settino\nversione " + vn + " · " + BUILD_TAG
             setTextColor(0xFF8A8A90.toInt()); textSize = 12f; gravity = Gravity.CENTER
             setPadding(0, dp(18), 0, dp(6))
         }, LinearLayout.LayoutParams(MP, WC))
