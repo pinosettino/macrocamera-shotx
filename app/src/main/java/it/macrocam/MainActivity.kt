@@ -74,6 +74,8 @@ import java.text.SimpleDateFormat
 import java.util.ArrayList
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
@@ -88,7 +90,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 37 · flash: luminosità regolabile (EV), niente taglio automatico"
+private const val BUILD_TAG = "build 38 · filtro bokeh: due scatti, cursori B e T, ESC e SAVE"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -293,6 +295,53 @@ class HSlider(c: Context) : View(c) {
     }
 }
 
+/** Cursore del filtro bokeh: linea bianca con manopola tonda che contiene la lettera (B = sfocatura, T = tolleranza). */
+class BokehSlider(c: Context, private val letter: String) : View(c) {
+    var f = 0.5f
+        set(v) { field = v.coerceIn(0f, 1f); invalidate() }
+    var onChange: (Float) -> Unit = {}
+
+    private val d = c.resources.displayMetrics.density
+    private val padH get() = 26 * d
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(cv: Canvas) {
+        val cy = height / 2f
+        val x = padH + f * (width - 2 * padH)
+        p.style = Paint.Style.STROKE
+        p.strokeCap = Paint.Cap.ROUND
+        p.color = 0x99000000.toInt()
+        p.strokeWidth = 5 * d
+        cv.drawLine(4 * d, cy, width - 4 * d, cy, p)
+        p.color = Color.WHITE
+        p.strokeWidth = 2.5f * d
+        cv.drawLine(4 * d, cy, width - 4 * d, cy, p)
+        p.style = Paint.Style.FILL
+        p.color = Color.WHITE
+        cv.drawCircle(x, cy, 19 * d, p)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 3 * d
+        p.color = Color.BLACK
+        cv.drawCircle(x, cy, 19 * d, p)
+        p.style = Paint.Style.FILL
+        p.textAlign = Paint.Align.CENTER
+        p.typeface = Typeface.DEFAULT_BOLD
+        p.textSize = 20 * d
+        cv.drawText(letter, x, cy - (p.ascent() + p.descent()) / 2f, p)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                parent.requestDisallowInterceptTouchEvent(true)
+                f = ((e.x - padH) / max(1f, width - 2 * padH)).coerceIn(0f, 1f)
+                onChange(f)
+            }
+        }
+        return true
+    }
+}
+
 /** TextureView che mantiene le proporzioni dell'anteprima. */
 class AutoTex(c: Context) : TextureView(c) {
     var cover = false   // true: riempie tutta l'area tagliando ciò che sporge; false: immagine intera con bande
@@ -343,8 +392,20 @@ class GearView(c: Context) : View(c) {
 class Shutter(c: Context) : View(c) {
     private var down = false
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bmpP = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    /** Se presente, il pulsante mostra questa immagine (modalità bokeh) invece del cerchio bianco. */
+    var skin: Bitmap? = null
+        set(v) { field = v; invalidate() }
 
     override fun onDraw(cv: Canvas) {
+        val sk = skin
+        if (sk != null) {
+            val k = if (down) 0.92f else 1f
+            val w = width * k
+            val l = (width - w) / 2f
+            cv.drawBitmap(sk, null, RectF(l, l, l + w, l + w), bmpP)
+            return
+        }
         val r = width / 2f
         p.color = Color.WHITE
         p.style = Paint.Style.STROKE
@@ -572,6 +633,38 @@ class MainActivity : Activity() {
     private var lastUri: Uri? = null
     private var lblT = 0L
 
+    // ---- filtro bokeh ----
+    private var bokehOn = false
+    private var bkEngineOk = false
+    /** 0 spento · 1 primo scatto · 2 secondo scatto (fuoco minimo) · 3 elaborazione · 4 regolazione T/B · 5 salvataggio */
+    @Volatile private var bkStage = 0
+    @Volatile private var bkGen = 0              // cambia a ogni uscita: scarta i risultati arrivati in ritardo
+    @Volatile private var bkForceD = 0f          // se > 0, la lente va a questa distanza (diottrie) invece che sul cursore
+    @Volatile private var bkHaveRes = false
+    @Volatile private var bkExpNs = 0L
+    @Volatile private var bkIsoV = 0
+    @Volatile private var bkGains: RggbChannelVector? = null
+    @Volatile private var bkTrans: ColorSpaceTransform? = null
+    @Volatile private var bkFocusBytes: ByteArray? = null
+    @Volatile private var bkBgBytes: ByteArray? = null
+    private var bkFocusOri = 0
+    private var bkJob: BokehJob? = null
+    private var bkTau = 2.0
+    private var bkB = 0.0
+    private var bkPrevBusy = false
+    private var bkPrevAgain = false
+    private val bkExec: ExecutorService = Executors.newSingleThreadExecutor()
+    private var bkDlg: AlertDialog? = null
+    private lateinit var bokehBtn: ImageView
+    private lateinit var shutterV: Shutter
+    private lateinit var bkView: ImageView
+    private lateinit var bkMsgV: TextView
+    private lateinit var bkBox: LinearLayout
+    private lateinit var bkSliderT: BokehSlider
+    private lateinit var bkSliderB: BokehSlider
+    private val bkClic by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_clic) }
+    private val bkSaveBmp by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_save) }
+
     // ---- voce ----
     private var vmode = 0   // 0 spento, 2 rumore vocale
     private val noiseOn: Boolean get() = vmode == 2
@@ -653,6 +746,8 @@ class MainActivity : Activity() {
         flashAdj = prefs.getInt("flashadj", 0).toFloat()
         flashMode = prefs.getInt("flashmode", 0)
         nSens = prefs.getInt("nsens", 1)
+        bokehOn = prefs.getBoolean("bokeh", false)
+        bkEngineOk = BokehEngine.init()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
@@ -673,6 +768,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         if (showingCrash) { super.onPause(); return }
         stopMic()
+        bkOnPause()
         oriL.disable()
         ui.removeCallbacks(zoomOffR)
         if (exLock) { exLock = false; applyExLock() }
@@ -816,6 +912,7 @@ class MainActivity : Activity() {
         var dy0 = 0f
         var lastStageTap = 0L
         stage.setOnTouchListener { _, e ->
+            if (bkStage != 0) return@setOnTouchListener true
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downZoomed = zoomed
@@ -843,7 +940,7 @@ class MainActivity : Activity() {
         ex.f = 0.5f
         ex.snap = 0.045f
         sl.onChange = { f -> onFocus(f) }
-        sl.onTap = { shoot() }
+        sl.onTap = { onShutter() }
         sl.onDot = { toggleBig() }
         ex.onChange = { f -> onExp(f) }
         ex.onTap = { toggleExLock() }
@@ -852,6 +949,29 @@ class MainActivity : Activity() {
         stage.addView(ex)
         reticle = Reticle(this)
         stage.addView(reticle, FrameLayout.LayoutParams(MP, MP, Gravity.CENTER))
+
+        // ---- filtro bokeh: copertura dell'anteprima, messaggio di stato, cursori B e T ----
+        bkView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+        }
+        stage.addView(bkView, FrameLayout.LayoutParams(MP, MP))
+        bkMsgV = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 15f; visibility = View.GONE
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xE61C1C1E.toInt()) }
+        }
+        stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
+        bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkB = v.toDouble(); bkRequestPreview() } }
+        bkSliderT = BokehSlider(this, "T").apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
+        bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
+        bkBox.addView(bkSliderT, LinearLayout.LayoutParams(MP, dp(52)))
+        stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
+            leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
+        })
 
         msgV = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 13f; visibility = View.GONE
@@ -920,13 +1040,20 @@ class MainActivity : Activity() {
 
         val triL = Tri(this, true).apply { setOnClickListener { setSide("l") } }
         val triR = Tri(this, false).apply { setOnClickListener { setSide("r") } }
-        val shutter = Shutter(this).apply { setOnClickListener { shoot() } }
+        shutterV = Shutter(this).apply { setOnClickListener { onShutter() } }
         val center = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         center.addView(triL, LinearLayout.LayoutParams(dp(40), dp(48)))
-        center.addView(shutter, LinearLayout.LayoutParams(dp(76), dp(76)).apply { marginStart = dp(18); marginEnd = dp(18) })
+        center.addView(shutterV, LinearLayout.LayoutParams(dp(76), dp(76)).apply { marginStart = dp(18); marginEnd = dp(18) })
         center.addView(triR, LinearLayout.LayoutParams(dp(40), dp(48)))
         bar.addView(center, LinearLayout.LayoutParams(WC, dp(80)))
-        bar.addView(View(this), LinearLayout.LayoutParams(0, dp(80), 1f))
+        val rightBox = FrameLayout(this)
+        bokehBtn = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Filtro bokeh"
+            setOnClickListener { onBokehBtn() }
+        }
+        rightBox.addView(bokehBtn, FrameLayout.LayoutParams(dp(62), dp(62), Gravity.CENTER_VERTICAL or Gravity.END))
+        bar.addView(rightBox, LinearLayout.LayoutParams(0, dp(80), 1f))
         barV = bar
         root.addView(bar, LinearLayout.LayoutParams(MP, WC))
 
@@ -1045,6 +1172,7 @@ class MainActivity : Activity() {
 
     private fun setMacro(on: Boolean) {
         macroOn = on
+        if (::bokehBtn.isInitialized) bkRefreshIcons()
         tvMacro.setTextColor(if (on) GREEN else Color.WHITE)
         sl.visibility = if (on) View.VISIBLE else View.GONE
         if (!on) { ui.removeCallbacks(zoomOffR); zoomed = false }
@@ -1072,7 +1200,7 @@ class MainActivity : Activity() {
     private var offY = 0f
 
     private fun windowHit(e: MotionEvent): Boolean {
-        if (zoomed || !macroOn || !::tv.isInitialized || tv.width <= 0 || tv.height <= 0) return false
+        if (bkStage != 0 || zoomed || !macroOn || !::tv.isInitialized || tv.width <= 0 || tv.height <= 0) return false
         val cx = tv.left + P.x * tv.width
         val cy = tv.top + P.y * tv.height
         val hw = tv.width / zoomF / 2f + dpf(14)
@@ -1420,6 +1548,7 @@ class MainActivity : Activity() {
             onFocus(sl.f, false)
             onExp(ex.f)
             updateReticle()
+            bkRefreshIcons()
             if (!manualFocus) {
                 if (afModeOk) { toast("Niente fuoco manuale: uso l'autofocus. Tocca l'anteprima per mettere a fuoco"); triggerAf() }
                 else toast("Questo telefono non permette il fuoco manuale")
@@ -1483,7 +1612,7 @@ class MainActivity : Activity() {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         if (macroOn && manualFocus) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusD)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, if (bkForceD > 0f) bkForceD else focusD)
         } else if (afAssist) {
             b.set(CaptureRequest.CONTROL_AF_MODE, afModeVal)
             if (maxAfRegions > 0 && arr.width() > 16 && arr.height() > 16) {
@@ -1626,6 +1755,7 @@ class MainActivity : Activity() {
         busy = true
         busySince = System.currentTimeMillis()
         vShot = "avviato"
+        if (bkActive()) bkStart1()
         flashV.alpha = 0.7f
         flashV.animate().alpha(0f).setDuration(250).start()
         if (afAssist && zoomed) {
@@ -1653,7 +1783,7 @@ class MainActivity : Activity() {
             return
         }
         // Flash vero solo con ISO automatico e AE_MODE_ON_ALWAYS_FLASH; in tutti gli altri casi (o se scelta nelle impostazioni) torcia.
-        val real = flashMode == 0 && isoVal == 0 && aeAlwaysFlashOk
+        val real = flashMode == 0 && isoVal == 0 && aeAlwaysFlashOk && bkStage == 0
         flashTorchSeq = !real
         flashSeq = true
         if (real) {
@@ -1774,7 +1904,7 @@ class MainActivity : Activity() {
         if (!wasTorch) cancelPrecapture()
     }
 
-    private fun fire() {
+    private fun fire(second: Boolean = false) {
         try {
             val c = cam ?: throw IllegalStateException("camera chiusa")
             val s = session ?: throw IllegalStateException("sessione chiusa")
@@ -1782,11 +1912,13 @@ class MainActivity : Activity() {
             val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(rd.surface)
             fill(b, false)
+            if (second) bkApplyLocks(b)
             // flash/torcia: fill() imposta già gli stessi parametri dell'anteprima (ALWAYS_FLASH oppure TORCH), così lo scatto
             // non cambia nulla rispetto alla misura appena fatta.
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
-            lastJpegOri = (sensorOri + devOri) % 360
+            if (!second) lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
+            val first = bkStage == 1 && !second
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     val fst = res.get(CaptureResult.FLASH_STATE) ?: CaptureResult.FLASH_STATE_UNAVAILABLE
@@ -1794,11 +1926,14 @@ class MainActivity : Activity() {
                     if (flashSeq && !flashTorchSeq && fst != CaptureResult.FLASH_STATE_FIRED) {
                         toast("Flash non scattato: ${flashStateName(fst)} · prova «Torcia» nelle impostazioni")
                     }
+                    if (first) bkStoreResult(res)
+                    if (bkStage != 0) return          // con il filtro bokeh flash e zoom si chiudono a fine procedura
                     if (vShot == "avviato") vShot = "scatto eseguito, salvo…"
                     endFlash()
                     restoreZoom()
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
+                    if (bkStage != 0) { bkShotFailed(); return }
                     busy = false
                     endFlash()
                     restoreZoom()
@@ -1807,6 +1942,7 @@ class MainActivity : Activity() {
                 }
             }, bg)
         } catch (e: Exception) {
+            if (bkStage != 0) { bkShotFailed(); return }
             busy = false
             endFlash()
             restoreZoom()
@@ -1817,12 +1953,20 @@ class MainActivity : Activity() {
 
     private fun onImage(r: ImageReader) {
         val img = r.acquireNextImage()
-        if (img == null) { vShot = "immagine nulla"; busy = false; return }
+        if (img == null) {
+            vShot = "immagine nulla"
+            if (bkStage != 0) bkShotFailed() else busy = false
+            return
+        }
         val buf = img.planes[0].buffer
         val bytes = ByteArray(buf.remaining())
         buf.get(bytes)
         img.close()
-        finishSave(bytes, lastJpegOri)
+        when (bkStage) {
+            1 -> { bkFocusBytes = bytes; bkFocusOri = lastJpegOri; bkStage = 2; bkStartSecond() }
+            2 -> { bkBgBytes = bytes; bkPrepare() }
+            else -> finishSave(bytes, lastJpegOri)
+        }
     }
 
     private fun finishSave(bytes: ByteArray, ori: Int) {
@@ -1851,8 +1995,8 @@ class MainActivity : Activity() {
         null
     }
 
-    private fun saveJpeg(bytes: ByteArray): Uri? {
-        val name = "MACRO_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+    private fun saveJpeg(bytes: ByteArray, nameIn: String? = null): Uri? {
+        val name = nameIn ?: ("MACRO_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg")
 
         val tree = prefs.getString("tree", null)
         if (tree != null) {
@@ -1894,6 +2038,309 @@ class MainActivity : Activity() {
                 put(MediaStore.Images.Media.DATA, f.absolutePath)
             }
             return contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+        }
+    }
+
+    // =====================================================================
+    // Filtro bokeh
+    // =====================================================================
+    private fun bkActive(): Boolean = bokehOn && bkEngineOk && macroOn && manualFocus && bkStage == 0
+
+    /** Pulsante di scatto (anche quello del cursore del fuoco): scatta, oppure salva se siamo in regolazione. */
+    private fun onShutter() {
+        when (bkStage) {
+            0 -> shoot()
+            4 -> bkSave()
+            else -> {}
+        }
+    }
+
+    /** Icona in basso a destra: attiva/disattiva il filtro, oppure (ESC) chiede di uscire dalla regolazione. */
+    private fun onBokehBtn() {
+        when {
+            bkStage == 3 || bkStage == 4 -> bkAskExit()
+            bkStage != 0 -> {}
+            !bkEngineOk -> toast("Filtro bokeh non disponibile: OpenCV non si è avviato")
+            !manualFocus -> toast("Il filtro bokeh richiede il fuoco manuale")
+            !macroOn -> toast("Attiva MACRO per usare il filtro bokeh")
+            else -> {
+                bokehOn = !bokehOn
+                prefs.edit().putBoolean("bokeh", bokehOn).apply()
+                bkRefreshIcons()
+                toast(if (bokehOn) "Bokeh attivo: due scatti, il secondo alla distanza minima" else "Bokeh disattivato")
+            }
+        }
+    }
+
+    /** Aggiorna icona del filtro e aspetto del tasto di scatto in base allo stato. */
+    private fun bkRefreshIcons() {
+        runOnUiThread {
+            if (!::bokehBtn.isInitialized || !::shutterV.isInitialized) return@runOnUiThread
+            val avail = bkEngineOk && macroOn && manualFocus
+            bokehBtn.setImageResource(when {
+                bkStage >= 3 -> R.drawable.bokeh_esc
+                bokehOn && avail -> R.drawable.bokeh_on
+                else -> R.drawable.bokeh_off
+            })
+            bokehBtn.alpha = when {
+                bkStage == 0 && !avail -> 0.4f
+                bkStage == 1 || bkStage == 2 || bkStage == 5 -> 0.5f
+                else -> 1f
+            }
+            shutterV.skin = when {
+                bkStage == 4 || bkStage == 5 -> bkSaveBmp
+                bokehOn && avail -> bkClic
+                else -> null
+            }
+            shutterV.alpha = if (bkStage == 0 || bkStage == 4) 1f else 0.5f
+        }
+    }
+
+    private fun bkMsg(t: String) {
+        runOnUiThread { bkMsgV.text = t; bkMsgV.visibility = View.VISIBLE }
+    }
+
+    // ---- scatti ----
+    private fun bkStart1() {
+        bkStage = 1
+        bkHaveRes = false
+        bkFocusBytes = null
+        bkBgBytes = null
+        bkTau = 2.0
+        bkB = 0.0
+        bkGen++
+        bkMsg("Bokeh: primo scatto…")
+        bkRefreshIcons()
+    }
+
+    /** Risultato del primo scatto: esposizione e bilanciamento da riusare identici nel secondo. */
+    private fun bkStoreResult(res: TotalCaptureResult) {
+        bkExpNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+        bkIsoV = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+        bkGains = res.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        bkTrans = res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        bkHaveRes = true
+    }
+
+    /** Secondo scatto: stessa esposizione e stesso bianco del primo, così le due foto si fondono senza scalini. */
+    private fun bkApplyLocks(b: CaptureRequest.Builder) {
+        if (manualOk && bkExpNs > 0L && bkIsoV > 0 && isoMax > 0 && expMax > 0L) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, bkIsoV.coerceIn(isoMin, isoMax))
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, bkExpNs.coerceIn(expMin, expMax))
+        }
+        val g = bkGains
+        val t = bkTrans
+        if (wbOk && g != null && t != null) {
+            b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+            b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            b.set(CaptureRequest.COLOR_CORRECTION_GAINS, g)
+            b.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, t)
+        }
+    }
+
+    private fun bkStartSecond() {
+        bkForceD = effMin            // distanza minima EFFETTIVA (con il moltiplicatore scelto nelle impostazioni)
+        bkMsg("Bokeh: secondo scatto…")
+        bkRefreshIcons()
+        update()
+        bg?.postDelayed({ bkWaitSecond(0) }, 200L)
+    }
+
+    private fun bkWaitSecond(n: Int) {
+        if (bkStage != 2) return
+        if ((lensMoving || !bkHaveRes) && n < 30) { bg?.postDelayed({ bkWaitSecond(n + 1) }, 80L); return }
+        bg?.postDelayed({ if (bkStage == 2) fire(true) }, 250L)    // la lente ha finito di muoversi: piccola pausa e scatto
+    }
+
+    private fun bkShotFailed() {
+        if (bkFocusBytes != null) {
+            toast("Secondo scatto non riuscito: salvo la foto a fuoco")
+            bkExitSaveFocus()
+        } else {
+            bkReset()
+            busy = false
+            endFlash()
+            restoreZoom()
+            toast("Scatto non riuscito")
+        }
+    }
+
+    // ---- elaborazione ----
+    private fun bkPrepare() {
+        val f = bkFocusBytes
+        val g = bkBgBytes
+        if (f == null || g == null) { bkShotFailed(); return }
+        bkStage = 3
+        val gen = bkGen
+        val ori = bkFocusOri
+        bkForceD = 0f
+        endFlash()
+        restoreZoom()
+        update()
+        bkMsg("Elaborazione…")
+        bkRefreshIcons()
+        runOnUiThread { bkView.setImageDrawable(null); bkView.visibility = View.VISIBLE }
+        bkExec.execute {
+            val cover = makeBmp(f, ori, 4)     // intanto si vede la foto a fuoco, non l'anteprima sfocata
+            ui.post { if (gen == bkGen && bkStage >= 3 && cover != null) bkView.setImageBitmap(cover) }
+            val job = BokehJob(f, g)
+            val ok = job.prepare()
+            val reason = job.failReason
+            ui.post {
+                if (gen != bkGen || bkStage != 3) { bkExec.execute { job.release() }; return@post }
+                if (!ok) {
+                    bkExec.execute { job.release() }
+                    toast("Bokeh non riuscito ($reason): salvo la foto a fuoco")
+                    bkExitSaveFocus()
+                    return@post
+                }
+                bkJob = job
+                bkStage = 4
+                bkSliderT.f = 0.5f
+                bkSliderB.f = 0f
+                bkMsgV.visibility = View.GONE
+                bkBox.visibility = View.VISIBLE
+                bkRefreshIcons()
+                bkRequestPreview()
+            }
+        }
+    }
+
+    /** Anteprima ridotta: si accodano le richieste e si elabora sempre solo l'ultima posizione dei cursori. */
+    private fun bkRequestPreview() {
+        val job = bkJob ?: return
+        if (bkStage != 4) return
+        if (bkPrevBusy) { bkPrevAgain = true; return }
+        bkPrevBusy = true
+        val gen = bkGen
+        val tau = bkTau
+        val b = bkB
+        val ori = bkFocusOri
+        bkExec.execute {
+            val bmp = try { job.preview(tau, b) } catch (t: Throwable) { null }
+            val rot = if (bmp != null) rotateBmp(bmp, ori) else null
+            ui.post {
+                bkPrevBusy = false
+                if (gen == bkGen && bkStage == 4 && rot != null) bkView.setImageBitmap(rot)
+                if (bkPrevAgain) { bkPrevAgain = false; bkRequestPreview() }
+            }
+        }
+    }
+
+    // ---- salvataggio e uscita ----
+    private fun bkSave() {
+        if (bkStage != 4) return
+        val job = bkJob ?: return
+        val f = bkFocusBytes ?: return
+        val ori = bkFocusOri
+        val tau = bkTau
+        val b = bkB
+        bkStage = 5
+        bkBox.visibility = View.GONE
+        bkMsg("Salvataggio…")
+        bkRefreshIcons()
+        bkExec.execute {
+            val out = job.renderFinal(tau, b)
+            val reason = job.failReason
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val uriF = try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
+            val uriB = if (out != null) try { saveJpeg(out, "MACRO_${stamp}_bokeh.jpg") } catch (e: Exception) { null } else null
+            val th = makeThumb(if (uriB != null && out != null) out else f, ori)
+            job.release()
+            runOnUiThread {
+                bkJob = null
+                val last = uriB ?: uriF
+                if (last != null) {
+                    lastUri = last
+                    if (th != null) thumbV.setImageBitmap(th)
+                    promptTxt.text = if (uriB != null) "Foto salvata (originale + bokeh)" else "Bokeh non riuscito: salvata la foto a fuoco"
+                    promptV.visibility = View.VISIBLE
+                    ui.removeCallbacks(hidePrompt)
+                    ui.postDelayed(hidePrompt, 7000)
+                } else toast("Salvataggio non riuscito")
+                if (out == null) toast("Bokeh non riuscito: $reason")
+                bkReset()
+                busy = false
+            }
+        }
+    }
+
+    /** Riporta tutto allo stato normale (macro pronta a un nuovo scatto). Non salva nulla. */
+    private fun bkReset() {
+        bkGen++
+        bkStage = 0
+        bkForceD = 0f
+        bkFocusBytes = null
+        bkBgBytes = null
+        runOnUiThread {
+            val j = bkJob
+            bkJob = null
+            if (j != null) bkExec.execute { j.release() }
+            bkPrevBusy = false
+            bkPrevAgain = false
+            if (::bkView.isInitialized) {
+                bkView.setImageDrawable(null)
+                bkView.visibility = View.GONE
+                bkBox.visibility = View.GONE
+                bkMsgV.visibility = View.GONE
+            }
+            bkRefreshIcons()
+        }
+        update()
+    }
+
+    /** Uscita senza il bokeh: viene salvata SOLO la foto scattata a fuoco. */
+    private fun bkExitSaveFocus() {
+        val f = bkFocusBytes
+        val ori = bkFocusOri
+        bkReset()
+        endFlash()
+        restoreZoom()
+        if (f != null) Thread { finishSave(f, ori) }.start() else busy = false
+    }
+
+    private fun bkAskExit() {
+        if (bkStage != 3 && bkStage != 4) return
+        if (bkDlg?.isShowing == true) return
+        bkDlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setMessage("Sicuro di voler uscire senza salvare? Verrà salvata solo la foto scattata a fuoco.")
+            .setPositiveButton("Esci") { _, _ -> if (bkStage == 3 || bkStage == 4) bkExitSaveFocus() }
+            .setNegativeButton("Resta", null)
+            .show()
+    }
+
+    /** Se l'app va in secondo piano durante la procedura non si perde la foto a fuoco. */
+    private fun bkOnPause() {
+        if (bkStage == 0) return
+        bkDlg?.dismiss()
+        if (bkStage == 5) return                      // il salvataggio finisce da solo
+        if (bkFocusBytes != null) bkExitSaveFocus() else { bkReset(); busy = false }
+    }
+
+    private fun makeBmp(b: ByteArray, deg: Int, sample: Int): Bitmap? = try {
+        val o = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bm = BitmapFactory.decodeByteArray(b, 0, b.size, o)
+        rotateBmp(bm, deg)
+    } catch (e: Throwable) {
+        null
+    }
+
+    private fun rotateBmp(bm: Bitmap, deg: Int): Bitmap {
+        if (deg % 360 == 0) return bm
+        val m = Matrix().apply { postRotate(deg.toFloat()) }
+        val r = Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, m, true)
+        if (r != bm) bm.recycle()
+        return r
+    }
+
+    /** Durante la procedura il tasto indietro fa la stessa cosa del tasto ESC invece di chiudere l'app. */
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        when {
+            bkStage == 3 || bkStage == 4 -> bkAskExit()
+            bkStage != 0 -> {}
+            else -> super.onBackPressed()
         }
     }
 
