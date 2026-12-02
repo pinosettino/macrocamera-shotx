@@ -34,7 +34,7 @@ import kotlin.math.sqrt
  *   job.release()                               sempre, anche se si annulla
  *
  * tau: tolleranza T (valore reale, consigliato 0.5..3.5, default 2.0)
- * b:   cursore B da 0 a 1 (0 = nessuna sfocatura extra; 1 = B_MAX_FRAC del lato lungo)
+ * b:   cursore B da 0 a 1 (0 = nessuna sfocatura extra; 1 = sfondo 5 volte più sfocato dell'originale)
  *
  * Tutte le dimensioni "in pixel" sono ricondotte a frazioni del lato lungo (LAVORO = 1000, LOW = 504,
  * pari ai valori che nel codice Python valevano per una foto da 2016 px), quindi anteprima e finale si somigliano.
@@ -42,7 +42,7 @@ import kotlin.math.sqrt
 
 private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfocatura e alpha
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
-private const val B_MAX_FRAC = 0.0125   // B=1 -> 1,25% del lato lungo (25 px su 2016 px)
+private const val B_GAIN = 4.0          // B=1 -> sfocatura totale dello sfondo pari a (1 + B_GAIN) volte quella originale
 
 object BokehEngine {
     fun init(): Boolean = try { OpenCVLoader.initLocal() } catch (t: Throwable) { false }
@@ -468,6 +468,15 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var sbFrac = 0.006
     private var comp: Composer? = null
 
+    /** Sfocatura gaussiana aggiuntiva (frazione del lato lungo) per la posizione b del cursore.
+     *  Le sfocature si sommano in quadratura, quindi il cursore agisce sulla sfocatura TOTALE: sb * (1 + B_GAIN*b). */
+    private fun extraFrac(b: Double): Double {
+        val c = b.coerceIn(0.0, 1.0)
+        if (c <= 0.0) return 0.0
+        val t = 1.0 + B_GAIN * c
+        return sbFrac * sqrt(t * t - 1.0)
+    }
+
     private fun bounds(b: ByteArray): Pair<Int, Int> {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(b, 0, b.size, o)
@@ -521,7 +530,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val c = comp ?: return null
         val s = sMap ?: return null
         val aw = alphaWork(s, tau)
-        val bf = bCursor.coerceIn(0.0, 1.0) * B_MAX_FRAC
+        val bf = extraFrac(bCursor)
         var fr: Frame? = null
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
         val rgba = Mat()
@@ -550,7 +559,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val wF = doubleArrayOf(wPrev[0], wPrev[1], wPrev[2] * rx, wPrev[3], wPrev[4], wPrev[5] * ry)
             c = Composer(f, g, wF, sbFrac)
             aw = alphaWork(s, tau)
-            val bf = bCursor.coerceIn(0.0, 1.0) * B_MAX_FRAC
+            val bf = extraFrac(bCursor)
             fr = c.build(aw, bf)
             out = Mat(c.H, c.W, CvType.CV_8UC3)
             val bandH = max(16, 1_500_000 / c.W)
