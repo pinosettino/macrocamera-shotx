@@ -34,7 +34,7 @@ import kotlin.math.sqrt
  *   job.release()                               sempre, anche se si annulla
  *
  * tau: tolleranza T (valore reale, consigliato 0.5..3.5, default 2.0)
- * b:   cursore B da 0 a 1 (0 = nessuna sfocatura extra; 1 = sfondo 5 volte più sfocato dell'originale)
+ * b:   cursore B da 0 a 1 (0 = nessuna sfocatura extra; 1 = B_MAX_FRAC del lato lungo, con risposta più dolce all'inizio)
  *
  * Tutte le dimensioni "in pixel" sono ricondotte a frazioni del lato lungo (LAVORO = 1000, LOW = 504,
  * pari ai valori che nel codice Python valevano per una foto da 2016 px), quindi anteprima e finale si somigliano.
@@ -42,7 +42,7 @@ import kotlin.math.sqrt
 
 private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfocatura e alpha
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
-private const val B_GAIN = 4.0          // B=1 -> sfocatura totale dello sfondo pari a (1 + B_GAIN) volte quella originale
+private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
 object BokehEngine {
     fun init(): Boolean = try { OpenCVLoader.initLocal() } catch (t: Throwable) { false }
@@ -469,13 +469,15 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var comp: Composer? = null
 
     /** Sfocatura gaussiana aggiuntiva (frazione del lato lungo) per la posizione b del cursore.
-     *  Le sfocature si sommano in quadratura, quindi il cursore agisce sulla sfocatura TOTALE: sb * (1 + B_GAIN*b). */
+     *  Ampiezza FISSA, indipendente da quanto la seconda foto risulti sfocata: così il cursore ha sempre un effetto visibile. */
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
-        if (c <= 0.0) return 0.0
-        val t = 1.0 + B_GAIN * c
-        return sbFrac * sqrt(t * t - 1.0)
+        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.5)
     }
+
+    /** Dati per capire cosa è successo (mostrati dall'app a fine elaborazione). */
+    var diag = ""
+        private set
 
     private fun bounds(b: ByteArray): Pair<Int, Int> {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -518,6 +520,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             sbFrac = estimateSb(fw, b, aw1)
             aw1.release(); fw.release()
             comp = Composer(f, b, w, sbFrac)
+            val scala = 1.0 / sqrt(abs(w[0] * w[4] - w[1] * w[3]))
+            diag = String.format(java.util.Locale.US, "Sfondo già sfocato ≈ %.1f%% del lato · scala %.3f · anteprima %d×%d",
+                sbFrac * 100, scala, b.cols(), b.rows())
             return true
         } catch (t: Throwable) {
             failReason = t.message ?: t.javaClass.simpleName
