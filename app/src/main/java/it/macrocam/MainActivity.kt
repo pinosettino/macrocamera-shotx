@@ -88,7 +88,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 36 · flash: misura preliminare sincronizzata + modalità torcia"
+private const val BUILD_TAG = "build 37 · flash: luminosità regolabile (EV), niente taglio automatico"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -548,7 +548,7 @@ class MainActivity : Activity() {
     @Volatile private var lampOn = false        // lampada: LED acceso fisso per illuminare la scena (si spegne uscendo dall'app)
     private var flashOn = false       // flash: il LED lampeggia solo al momento dello scatto
     @Volatile private var flashSeq = false     // scatto con flash in corso
-    @Volatile private var flashCut = -1f       // EV tolti all'esposizione dello scatto con flash: -1 = automatico (distanza di fuoco), 0..4 = fisso
+    @Volatile private var flashAdj = 0f        // correzione di luminosità dello scatto con flash, in EV: negativa = più scura, positiva = più chiara (0 = come decide il telefono)
     private var flashMode = 0                  // 0 = flash vero (impulso del LED), 1 = torcia (luce continua durante lo scatto)
     @Volatile private var flashTorchSeq = false   // lo scatto con flash in corso usa la torcia invece dell'impulso
     @Volatile private var precapPhase = 0      // misura preliminare: 0 inattiva, 1 attendo che parta, 2 attendo che finisca
@@ -650,8 +650,7 @@ class MainActivity : Activity() {
         vmode = prefs.getInt("vmode", 0)
         coverFit = prefs.getInt("fit", 1) == 1
         flashOn = prefs.getBoolean("flash", false)
-        flashCut = prefs.getInt("flashcut", -1).toFloat()
-        flashCut = 0f
+        flashAdj = prefs.getInt("flashadj", 0).toFloat()
         flashMode = prefs.getInt("flashmode", 0)
         nSens = prefs.getInt("nsens", 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1200,14 +1199,7 @@ class MainActivity : Activity() {
 
     private fun flashLine(): String {
         if (!flashOk) return "Flash LED: non presente"
-        val cutStr = String.format(Locale.US, "%.1f", flashCutNow())
-        val dEff = effectiveFlashDiopters()
-        val distInfo = if (flashCut < 0f && macroOn && dEff > 0.05f) {
-            " · dist. flash " + String.format(Locale.US, "%.1f", 100f / dEff) + " cm (" +
-                String.format(Locale.US, "%.2f", dEff) + "D) → -" + cutStr + " EV"
-        } else {
-            " · taglio -" + cutStr + " EV"
-        }
+        val distInfo = " · luminosità " + String.format(Locale.US, "%+.0f", flashAdj) + " EV"
         return "Flash ultimo scatto: " + flashStateName(lastFlashState) + " · modo: " + lastFlashStrategy + distInfo +
             "\nMisura preliminare: " + precapInfo
     }
@@ -1245,17 +1237,8 @@ class MainActivity : Activity() {
         return gotFocusD
     }
 
-    private fun flashCutNow(): Float {
-        if (flashCut >= 0f) return flashCut
-        if (flashTorchSeq && isoVal == 0) return 0f   // torcia + ISO automatico: l'esposizione si adatta da sola
-        if (!macroOn) {
-            // In modalità normale usiamo una riduzione base moderata e costante (1.5 EV)
-            return 1.5f
-        }
-        val d = effectiveFlashDiopters()
-        if (d <= 0.05f) return 0f
-        return (2f * ln(0.3f * d) / ln(2f)).coerceIn(0f, 4f)
-    }
+    /** EV da togliere all'esposizione dello scatto con flash (negativo = si aggiunge luce). */
+    private fun flashCutNow(): Float = -flashAdj
 
     private fun curTimeNs(): Long {
         val t = (t0 * 2.0.pow((exEv - (if (flashSeq) flashCutNow() else 0f)).toDouble())).toLong()
@@ -2089,16 +2072,17 @@ class MainActivity : Activity() {
                 text = "Flash vero: la potenza la decide il telefono con un pre-lampo di misura. Torcia: il LED resta acceso circa un secondo intorno allo scatto e l'esposizione si adatta da sola (più affidabile, meno potente). Con ISO manuale si usa sempre la torcia."
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
             })
-            box.addView(label("FLASH: RIDUZIONE DELL'ESPOSIZIONE"))
-            fun fb(v: Int) = btn(if (v < 0) "Auto (distanza)" else if (v == 0) "Nessuna" else "−$v EV", flashCut.toInt() == v) {
-                flashCut = v.toFloat()
-                prefs.edit().putInt("flashcut", v).apply()
+            box.addView(label("FLASH: LUMINOSITÀ DELLA FOTO"))
+            fun fb(v: Int) = btn(if (v == 0) "0 (telefono)" else String.format(Locale.US, "%+d EV", v), flashAdj.toInt() == v) {
+                flashAdj = v.toFloat()
+                prefs.edit().putInt("flashadj", v).apply()
+                update()
                 fillSettings(box)
             }
-            box.addView(row(fb(-1), fb(0)))
-            box.addView(row(fb(1), fb(2), fb(3), fb(4)))
+            box.addView(row(fb(-2), fb(-1), fb(0)))
+            box.addView(row(fb(1), fb(2)))
             box.addView(TextView(this).apply {
-                text = "Con la misura preliminare corretta di solito non serve tagliare: prova prima «Nessuna». Auto: più il fuoco è vicino, più scurisce (da 30 cm in giù, fino a −4 EV). Con la torcia e ISO automatico l'Auto non taglia nulla (l'esposizione si adatta da sola); i valori fissi si applicano sempre. Il telefono può limitare la riduzione in esposizione automatica (di solito a −2 EV)."
+                text = "La potenza del LED la decide il telefono e da qui non si può cambiare (Camera2 lo permette solo su Android 15 o più recente). Questa voce regola invece quanta luce registra il sensore: −1 EV dimezza la luminosità della foto, +1 la raddoppia. Il telefono può limitare la correzione (di solito a ±2 EV)."
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
             })
         }
