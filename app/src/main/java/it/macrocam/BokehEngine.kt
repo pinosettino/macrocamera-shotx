@@ -44,13 +44,6 @@ private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfo
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
-// Stima del fuoco per confronto tra le due foto (vedi stimaFuocoRel)
-private const val USA_DUE_FOTO = true   // true = fuoco stimato confrontando le due foto; false = metodo originale a foto singola
-private const val PROPAGAZIONE_MULTI = true   // true = se una zona liscia non ha evidenza, ereditala da zone più lontane (raggio 6%); false = come l'originale
-private const val S0 = 3.0              // valore di s dello sfondo. Più basso = più area a fuoco a parità di tau
-private const val PERC_BG = 0.25        // percentile dello score usato come "livello tipico dello sfondo"
-private val BANDE = listOf(Pair(1.0, 2.0))   // coppie di sigma (px a risoluzione LAVORO) delle bande DoG
-
 object BokehEngine {
     fun init(): Boolean = try { OpenCVLoader.initLocal() } catch (t: Throwable) { false }
 }
@@ -220,96 +213,6 @@ private fun stimaBlur(bgr: Mat, sc: Double, raggio: Double): Triple<Mat, Mat, Ma
     return Triple(g, sig, den)
 }
 
-private fun percentileAll(m: Mat, p: Double): Double {
-    val n = m.total().toInt()
-    val a = FloatArray(n); m.get(0, 0, a); a.sort()
-    return a[((n - 1) * p).toInt()].toDouble()
-}
-
-private fun percentileMasked(m: Mat, mask: Mat, p: Double): Double {
-    val n = m.total().toInt()
-    val a = FloatArray(n); m.get(0, 0, a)
-    val mk = ByteArray(n); mask.get(0, 0, mk)
-    val l = FloatArray(n); var c = 0
-    for (i in 0 until n) if (mk[i].toInt() != 0) l[c++] = a[i]
-    if (c == 0) return 0.0
-    java.util.Arrays.sort(l, 0, c)
-    return l[((c - 1) * p).toInt()].toDouble()
-}
-
-/** Energia locale di una banda passa-banda (differenza di gaussiane s1/s2), mediata su una finestra win x win. */
-private fun bandEnergy(img: Mat, s1: Double, s2: Double, win: Int, out: Mat) {
-    scoped {
-        val a = mat(); blur(img, a, s1)
-        val b = mat(); blur(img, b, s2)
-        val d = mat(); Core.subtract(a, b, d)
-        val d2 = mat(); Core.multiply(d, d, d2)
-        Imgproc.boxFilter(d2, out, -1, Size(win.toDouble(), win.toDouble()), Point(-1.0, -1.0), true, Core.BORDER_REFLECT)
-    }
-}
-
-/**
- * Alternativa a stimaBlur che sfrutta entrambe le foto (già registrate). Invece di chiedersi "quanto è sfocata
- * questa zona?" (ambiguo: una zona frastagliata sfocata e una piatta nitida possono sembrare uguali), si chiede
- * "quanto è PIÙ nitida la foto a fuoco rispetto a quella di sfondo, nello stesso punto?". Il dettaglio originale
- * della scena è identico nelle due foto e si semplifica nel rapporto, resta solo l'effetto della messa a fuoco.
- *
- * Stessa interfaccia di stimaBlur: (gray32 a scala sc, s, evidenza). s è piccolo dove F è molto più nitida di B,
- * vale ~S0 dove la nitidezza è uguale (sfondo), quindi alphaWork/tau continuano a funzionare senza modifiche:
- * alpha = 0.5 quando il rapporto di nitidezza è tau volte quello tipico dello sfondo (a meno di S0/tau).
- */
-private fun stimaFuocoRel(fw: Mat, bg: Mat, sc: Double): Triple<Mat, Mat, Mat> {
-    val g = Mat(); val sig = Mat(); val den = Mat()
-    scoped {
-        fun gray32(bgr: Mat, dst: Mat) {
-            val gr = mat(); Imgproc.cvtColor(bgr, gr, Imgproc.COLOR_BGR2GRAY)
-            val gs = mat(); Imgproc.resize(gr, gs, Size(), sc, sc, Imgproc.INTER_AREA)
-            gs.convertTo(dst, CvType.CV_32F)
-        }
-        // contrasto relativo (grigio / luminosità locale): annulla le differenze di esposizione tra i due scatti
-        fun norm(src: Mat): Mat {
-            val loc = mat(); blur(src, loc, 0.03 * LAVORO); Core.add(loc, Scalar(8.0), loc)
-            val r = mat(); Core.divide(src, loc, r, 100.0)
-            return r
-        }
-        gray32(fw, g)
-        val gB = mat(); gray32(bg, gB)
-        val f = norm(g); val b = norm(gB)
-        val num = track(Mat.zeros(g.size(), CvType.CV_32F))
-        val wsum = track(Mat.zeros(g.size(), CvType.CV_32F))
-        val tf = mat(); val tb = mat()
-        for ((s1, s2) in BANDE) {
-            bandEnergy(f, s1, s2, (3 * s2).toInt() or 1, tf)
-            bandEnergy(b, s1, s2, (3 * s2).toInt() or 1, tb)
-            scoped {
-                val mn = mat(); Core.min(tf, tb, mn)
-                val nf = percentileAll(mn, 0.10)                      // pavimento di rumore della banda
-                val eps = 4 * nf + 1e-6
-                val a1 = mat(); Core.add(tf, Scalar(eps), a1)
-                val a2 = mat(); Core.add(tb, Scalar(eps), a2)
-                val q = mat(); Core.divide(a1, a2, q)
-                val lr = mat(); Core.log(q, lr)                       // log del rapporto di nitidezza F/B
-                val mx = mat(); Core.max(tf, tb, mx)
-                Core.subtract(mx, Scalar(4 * nf), mx); Core.max(mx, Scalar(0.0), mx)   // peso = evidenza sopra il rumore
-                val t = mat(); Core.multiply(lr, mx, t)
-                Core.add(num, t, num); Core.add(wsum, mx, wsum)
-            }
-        }
-        val wd = mat(); Core.max(wsum, Scalar(1e-9), wd)
-        val score = mat(); Core.divide(num, wd, score)
-        // livello tipico dello sfondo: percentile basso dello score dove c'è evidenza (si assume che lo sfondo
-        // occupi almeno ~25% delle zone con dettaglio)
-        val ok = mat(); Core.compare(wsum, Scalar(percentilePos(wsum, 0.35)), ok, Core.CMP_GE)
-        val ref = minOf(percentileMasked(score, ok, PERC_BG), 0.3)
-        val e = mat(); score.convertTo(e, CvType.CV_32F, -1.0, ref)
-        Core.exp(e, e)
-        e.convertTo(sig, CvType.CV_32F, S0, 0.0)
-        Core.min(sig, Scalar(40.0), sig)
-        wsum.copyTo(den)
-    }
-    return Triple(g, sig, den)
-}
-
 /** Filtro guidato (He et al.). */
 private fun guided(guide: Mat, p: Mat, r: Int, eps: Double, out: Mat) {
     scoped {
@@ -337,36 +240,24 @@ private fun guided(guide: Mat, p: Mat, r: Int, eps: Double, out: Mat) {
 }
 
 /** Calcolata UNA volta: sfocatura locale propagata lungo i bordi (99 = nessuna evidenza -> sfondo). Risoluzione di lavoro. */
-private fun computeSMap(fw: Mat, bg: Mat): Mat {
+private fun computeSMap(fw: Mat): Mat {
     val sc = LAVORO / max(fw.rows(), fw.cols()).toDouble()
-    val (g, sig0, den) = if (USA_DUE_FOTO) stimaFuocoRel(fw, bg, sc) else stimaBlur(fw, sc, 8.0)
+    val (g, sig0, den) = stimaBlur(fw, sc, 8.0)
     val s = Mat()
     scoped {
         val thr = percentilePos(den, 0.35)
         val af = mat(); Core.compare(den, Scalar(thr), af, Core.CMP_GE)
         val wgt = mat(); af.convertTo(wgt, CvType.CV_32F, 1.0 / 255.0, 0.0)
         val g01 = mat(); g.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
+        val r = max(4, (0.03 * max(g.rows(), g.cols())).toInt())
         val sw = mat(); Core.multiply(sig0, wgt, sw)
-        // propagazione lungo l'immagine guida a raggi crescenti: le zone piatte senza evidenza propria ereditano
-        // il valore dalle zone con dettaglio più vicine (prima raggio 3%, poi 6% del lato lungo)
-        s.create(g.rows(), g.cols(), CvType.CV_32F); s.setTo(Scalar(99.0))
-        val done = track(Mat.zeros(g.size(), CvType.CV_8U))
-        val raggi = if (PROPAGAZIONE_MULTI) doubleArrayOf(0.03, 0.06) else doubleArrayOf(0.03)
-        for ((i, rf) in raggi.withIndex()) {
-            scoped {
-                val r = max(4, (rf * max(g.rows(), g.cols())).toInt())
-                val eps = 2e-3 * (1 shl i)
-                val num = mat(); guided(g01, sw, r, eps, num)
-                val d2 = mat(); guided(g01, wgt, r, eps, d2)
-                val ev = mat(); Core.compare(d2, Scalar(0.2), ev, Core.CMP_GT)
-                val nd = mat(); Core.bitwise_not(done, nd)
-                val use = mat(); Core.bitwise_and(ev, nd, use)
-                val dm = mat(); Core.max(d2, Scalar(0.2), dm)
-                val q = mat(); Core.divide(num, dm, q)
-                q.copyTo(s, use)
-                Core.bitwise_or(done, use, done)
-            }
-        }
+        val num = mat(); guided(g01, sw, r, 2e-3, num)
+        val d2 = mat(); guided(g01, wgt, r, 2e-3, d2)
+        val ev = mat(); Core.compare(d2, Scalar(0.2), ev, Core.CMP_GT)
+        val dm = mat(); Core.max(d2, Scalar(0.2), dm)
+        val q = mat(); Core.divide(num, dm, q)
+        s.create(q.rows(), q.cols(), CvType.CV_32F); s.setTo(Scalar(99.0))
+        q.copyTo(s, ev)
     }
     g.release(); sig0.release(); den.release()
     return s
@@ -623,7 +514,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             wPrev = w
             val fw = Mat()
             warpBand(f, w, 1.0, 0, 0, b.cols(), b.rows(), fw, Imgproc.INTER_LANCZOS4)
-            val s = computeSMap(fw, b)
+            val s = computeSMap(fw)
             sMap = s
             val aw1 = alphaWork(s, 1.0)                         // stima dello sfondo con T=1.0 come nel codice originale
             sbFrac = estimateSb(fw, b, aw1)
