@@ -972,9 +972,10 @@ class MainActivity : Activity() {
         bkSliderB = BokehSlider(this, "B").apply { f = 0.5f; onChange = { v -> bkTauB = 1.0 + 4.0 * v; bkRequestPreview() } }
         bkSliderC = BokehSlider(this, "C").apply { f = 0f; onChange = { v -> bkC = v.toDouble(); bkRequestPreview() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        bkBox.addView(bkSliderA, LinearLayout.LayoutParams(MP, dp(48)))
-        bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(48)))
+        // dall'alto: C, B, A: quindi dal basso A, B, C
         bkBox.addView(bkSliderC, LinearLayout.LayoutParams(MP, dp(48)))
+        bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(48)))
+        bkBox.addView(bkSliderA, LinearLayout.LayoutParams(MP, dp(48)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
