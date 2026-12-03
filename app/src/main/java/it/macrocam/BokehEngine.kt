@@ -45,10 +45,11 @@ private const val LOW = 504.0           // lato lungo delle mappe a bassa risolu
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
 // Stima del fuoco per confronto tra le due foto (vedi stimaFuocoRel)
-private const val USA_DUE_FOTO = true   // false = vecchio metodo a foto singola (per confronto A/B)
-private const val S0 = 4.0              // valore di s assegnato allo sfondo: con tau < ~2.9 lo sfondo ha alpha = 0
+private const val USA_DUE_FOTO = true   // true = fuoco stimato confrontando le due foto; false = metodo originale a foto singola
+private const val PROPAGAZIONE_MULTI = true   // true = se una zona liscia non ha evidenza, ereditala da zone più lontane (raggio 6%); false = come l'originale
+private const val S0 = 3.0              // valore di s dello sfondo. Più basso = più area a fuoco a parità di tau
 private const val PERC_BG = 0.25        // percentile dello score usato come "livello tipico dello sfondo"
-private val BANDE = listOf(Pair(1.0, 2.0), Pair(2.0, 4.0), Pair(4.0, 8.0))   // coppie di sigma (px a risoluzione LAVORO) delle bande DoG
+private val BANDE = listOf(Pair(1.0, 2.0))   // coppie di sigma (px a risoluzione LAVORO) delle bande DoG
 
 object BokehEngine {
     fun init(): Boolean = try { OpenCVLoader.initLocal() } catch (t: Throwable) { false }
@@ -347,10 +348,11 @@ private fun computeSMap(fw: Mat, bg: Mat): Mat {
         val g01 = mat(); g.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
         val sw = mat(); Core.multiply(sig0, wgt, sw)
         // propagazione lungo l'immagine guida a raggi crescenti: le zone piatte senza evidenza propria ereditano
-        // il valore dalle zone con dettaglio più vicine (prima raggio piccolo, poi 8% e 20% del lato lungo)
+        // il valore dalle zone con dettaglio più vicine (prima raggio 3%, poi 6% del lato lungo)
         s.create(g.rows(), g.cols(), CvType.CV_32F); s.setTo(Scalar(99.0))
         val done = track(Mat.zeros(g.size(), CvType.CV_8U))
-        for ((i, rf) in doubleArrayOf(0.03, 0.08, 0.20).withIndex()) {
+        val raggi = if (PROPAGAZIONE_MULTI) doubleArrayOf(0.03, 0.06) else doubleArrayOf(0.03)
+        for ((i, rf) in raggi.withIndex()) {
             scoped {
                 val r = max(4, (rf * max(g.rows(), g.cols())).toInt())
                 val eps = 2e-3 * (1 shl i)
