@@ -296,7 +296,7 @@ class HSlider(c: Context) : View(c) {
 }
 
 /** Cursore del filtro bokeh: linea bianca con manopola tonda che contiene la lettera (B = sfocatura, T = tolleranza). */
-class BokehSlider(c: Context, private val letter: String) : View(c) {
+class BokehSlider(c: Context, private val letter: String, private val mirrored: Boolean = false) : View(c) {
     var f = 0.5f
         set(v) { field = v.coerceIn(0f, 1f); invalidate() }
     var onChange: (Float) -> Unit = {}
@@ -307,7 +307,7 @@ class BokehSlider(c: Context, private val letter: String) : View(c) {
 
     override fun onDraw(cv: Canvas) {
         val cy = height / 2f
-        val x = padH + f * (width - 2 * padH)
+        val x = padH + (if (mirrored) 1f - f else f) * (width - 2 * padH)
         p.style = Paint.Style.STROKE
         p.strokeCap = Paint.Cap.ROUND
         p.color = 0x99000000.toInt()
@@ -334,7 +334,8 @@ class BokehSlider(c: Context, private val letter: String) : View(c) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                 parent.requestDisallowInterceptTouchEvent(true)
-                f = ((e.x - padH) / max(1f, width - 2 * padH)).coerceIn(0f, 1f)
+                val u = ((e.x - padH) / max(1f, width - 2 * padH)).coerceIn(0f, 1f)
+                f = if (mirrored) 1f - u else u
                 onChange(f)
             }
         }
@@ -965,7 +966,7 @@ class MainActivity : Activity() {
         }
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
         bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkB = v.toDouble(); bkRequestPreview() } }
-        bkSliderT = BokehSlider(this, "T").apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
+        bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderT, LinearLayout.LayoutParams(MP, dp(52)))
