@@ -90,7 +90,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 41 · bokeh: tolleranza A e B massima a sinistra, minima (non zero) a destra"
+private const val BUILD_TAG = "build 38 · filtro bokeh: due scatti, cursori B e T, ESC e SAVE"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -649,10 +649,8 @@ class MainActivity : Activity() {
     @Volatile private var bkBgBytes: ByteArray? = null
     private var bkFocusOri = 0
     private var bkJob: BokehJob? = null
-    // posizioni dei cursori A, B, C (0 = sinistra = foto originale)
-    private var bkFa = 0.0
-    private var bkFb = 0.0
-    private var bkFc = 0.0
+    private var bkTau = 2.0
+    private var bkB = 0.0
     private var bkPrevBusy = false
     private var bkPrevAgain = false
     private val bkExec: ExecutorService = Executors.newSingleThreadExecutor()
@@ -662,9 +660,8 @@ class MainActivity : Activity() {
     private lateinit var bkView: ImageView
     private lateinit var bkMsgV: TextView
     private lateinit var bkBox: LinearLayout
-    private lateinit var bkSliderA: BokehSlider
+    private lateinit var bkSliderT: BokehSlider
     private lateinit var bkSliderB: BokehSlider
-    private lateinit var bkSliderC: BokehSlider
     private val bkClic by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_clic) }
     private val bkSaveBmp by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_save) }
 
@@ -967,17 +964,11 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xE61C1C1E.toInt()) }
         }
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
-        // Tutti a sinistra = foto originale; spostandoli a destra si sconfina negli altri livelli.
-        // A: la foto a fuoco cede il posto allo sfondo reale · B: lo sfondo reale cede il posto alla sua versione sfocata
-        // C: quanto è sfocata quella versione (0 = non c'è)
-        bkSliderA = BokehSlider(this, "A").apply { f = 0f; onChange = { v -> bkFa = v.toDouble(); bkRequestPreview() } }
-        bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkFb = v.toDouble(); bkRequestPreview() } }
-        bkSliderC = BokehSlider(this, "C").apply { f = 0f; onChange = { v -> bkFc = v.toDouble(); bkRequestPreview() } }
+        bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkB = v.toDouble(); bkRequestPreview() } }
+        bkSliderT = BokehSlider(this, "T").apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        // dall'alto: C, B, A: quindi dal basso A, B, C
-        bkBox.addView(bkSliderC, LinearLayout.LayoutParams(MP, dp(48)))
-        bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(48)))
-        bkBox.addView(bkSliderA, LinearLayout.LayoutParams(MP, dp(48)))
+        bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
+        bkBox.addView(bkSliderT, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
@@ -2115,9 +2106,8 @@ class MainActivity : Activity() {
         bkHaveRes = false
         bkFocusBytes = null
         bkBgBytes = null
-        bkFa = 0.0
-        bkFb = 0.0
-        bkFc = 0.0
+        bkTau = 2.0
+        bkB = 0.0
         bkGen++
         bkMsg("Bokeh: primo scatto…")
         bkRefreshIcons()
@@ -2207,9 +2197,8 @@ class MainActivity : Activity() {
                 }
                 bkJob = job
                 bkStage = 4
-                bkSliderA.f = 0f
+                bkSliderT.f = 0.5f
                 bkSliderB.f = 0f
-                bkSliderC.f = 0f
                 bkMsgV.visibility = View.GONE
                 bkBox.visibility = View.VISIBLE
                 toast(job.diag)
@@ -2226,12 +2215,11 @@ class MainActivity : Activity() {
         if (bkPrevBusy) { bkPrevAgain = true; return }
         bkPrevBusy = true
         val gen = bkGen
-        val fa = bkFa
-        val fb = bkFb
-        val fc = bkFc
+        val tau = bkTau
+        val b = bkB
         val ori = bkFocusOri
         bkExec.execute {
-            val bmp = try { job.preview(fa, fb, fc) } catch (t: Throwable) { null }
+            val bmp = try { job.preview(tau, b) } catch (t: Throwable) { null }
             val rot = if (bmp != null) rotateBmp(bmp, ori) else null
             ui.post {
                 bkPrevBusy = false
@@ -2247,15 +2235,14 @@ class MainActivity : Activity() {
         val job = bkJob ?: return
         val f = bkFocusBytes ?: return
         val ori = bkFocusOri
-        val fa = bkFa
-        val fb = bkFb
-        val fc = bkFc
+        val tau = bkTau
+        val b = bkB
         bkStage = 5
         bkBox.visibility = View.GONE
         bkMsg("Salvataggio…")
         bkRefreshIcons()
         bkExec.execute {
-            val out = job.renderFinal(fa, fb, fc)
+            val out = job.renderFinal(tau, b)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val uriF = try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
