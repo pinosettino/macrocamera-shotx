@@ -10,6 +10,7 @@ import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
+import org.opencv.core.Rect
 import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
@@ -476,34 +477,52 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private fun edgeSigma(v: Double): Double = 1.0 + EDGE_MAX * v * v
 
     /**
-     * Maschera finale = maschera automatica (dipende da T e M) x livello delle cancellazioni a mano.
-     * Ogni tratto è [raggio, u0, v0, u1, v1, ...] con coordinate normalizzate 0..1 nell'orientamento del sensore
-     * e raggio come frazione del lato lungo. Il livello viene ridisegnato a ogni chiamata (pochi ms), quindi non
-     * c'è stato condiviso tra thread. Le cancellazioni restano valide anche quando si muove T. Chi chiama rilascia.
+     * Maschera finale = maschera automatica (dipende da T e M) + ritocchi a mano applicati nell'ordine in cui sono stati fatti.
+     * Ogni tratto è [raggio, u0, v0, u1, v1, ...] con coordinate normalizzate 0..1 nell'orientamento del sensore e raggio
+     * come frazione del lato lungo; raggio NEGATIVO = gomma "più" (aggiunge maschera), positivo = gomma "meno" (cancella).
+     * Ogni tratto viene calcolato solo sul proprio rettangolo, così il costo resta basso anche con molti tratti. I ritocchi
+     * restano validi quando si muove T. Non c'è stato condiviso tra thread: tutto si ridisegna a ogni chiamata.
      */
     private fun makeAlpha(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?): Mat {
         val edge = edgeSigma(edgeCursor)
         val aw = alphaWork(s, tau, edge)
         if (strokes.isNullOrEmpty()) return aw
-        scoped {
-            val um = track(Mat(aw.rows(), aw.cols(), CvType.CV_32F, Scalar(1.0)))
-            val wpx = aw.cols().toDouble(); val hpx = aw.rows().toDouble(); val lato = max(wpx, hpx)
-            for (st in strokes) {
-                if (st.size < 3) continue
-                val rad = max(1.0, st[0] * lato)
-                val th = max(1, (2 * rad).roundToInt())
+        val sg = max(2.0, edge)                                   // bordo del pennello: almeno 2 px, poi segue il cursore M
+        val margin = (3 * sg).toInt() + 2
+        val wpx = aw.cols(); val hpx = aw.rows(); val lato = max(wpx, hpx).toDouble()
+        for (st in strokes) {
+            if (st.size < 3) continue
+            val add = st[0] < 0f
+            val rad = max(1.0, Math.abs(st[0]) * lato)
+            val th = max(1, (2 * rad).roundToInt())
+            var x0 = Double.MAX_VALUE; var y0 = Double.MAX_VALUE; var x1 = -Double.MAX_VALUE; var y1 = -Double.MAX_VALUE
+            var k = 1
+            while (k + 1 < st.size) {
+                val px = st[k].toDouble() * wpx; val py = st[k + 1].toDouble() * hpx
+                x0 = minOf(x0, px); x1 = maxOf(x1, px); y0 = minOf(y0, py); y1 = maxOf(y1, py)
+                k += 2
+            }
+            val rx0 = max(0, (x0 - rad).toInt() - margin); val ry0 = max(0, (y0 - rad).toInt() - margin)
+            val rx1 = minOf(wpx, (x1 + rad).toInt() + margin + 1); val ry1 = minOf(hpx, (y1 + rad).toInt() + margin + 1)
+            if (rx1 <= rx0 || ry1 <= ry0) continue
+            scoped {
+                val sub = track(aw.submat(Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)))   // vista su aw: le operazioni scrivono in aw
+                val m = track(Mat.zeros(sub.rows(), sub.cols(), CvType.CV_32F))
                 var prev: Point? = null
                 var i = 1
                 while (i + 1 < st.size) {
-                    val p = Point(st[i] * wpx, st[i + 1] * hpx)
-                    Imgproc.circle(um, p, rad.roundToInt(), Scalar(0.0), -1)
-                    if (prev != null) Imgproc.line(um, prev, p, Scalar(0.0), th)
+                    val p = Point(st[i].toDouble() * wpx - rx0, st[i + 1].toDouble() * hpx - ry0)
+                    Imgproc.circle(m, p, rad.roundToInt(), Scalar(1.0), -1)
+                    if (prev != null) Imgproc.line(m, prev, p, Scalar(1.0), th)
                     prev = p; i += 2
                 }
+                val mb = mat(); blur(m, mb, sg)
+                val inv = mat(); mb.convertTo(inv, CvType.CV_32F, -1.0, 1.0)      // 1 - m
+                Core.multiply(sub, inv, sub)                                       // aw * (1 - m)
+                if (add) Core.add(sub, mb, sub)                                    // ... + m  (aggiunge)
             }
-            val ub = mat(); blur(um, ub, max(2.0, edge))          // bordo del pennello: almeno 2 px, poi segue il cursore M
-            Core.multiply(aw, ub, aw); clip(aw, 0.0, 1.0)
         }
+        clip(aw, 0.0, 1.0)
         return aw
     }
 
