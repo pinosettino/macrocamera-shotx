@@ -55,6 +55,7 @@ import android.provider.MediaStore
 import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -337,6 +338,109 @@ class BokehSlider(c: Context, private val letter: String, private val mirrored: 
                 val u = ((e.x - padH) / max(1f, width - 2 * padH)).coerceIn(0f, 1f)
                 f = if (mirrored) 1f - u else u
                 onChange(f)
+            }
+        }
+        return true
+    }
+}
+
+/**
+ * Gomma a due elementi: la PUNTA (cerchio con il raggio del pennello, è lei a cancellare) e l'AGGANCIO per il dito,
+ * collegati da una linea. Così il dito non copre ciò che si cancella.
+ *  - trascinare l'aggancio: la punta lo segue (mantenendo la disposizione) e cancella;
+ *  - tenere premuto l'aggancio senza muoversi (~0,3 s): scatta una vibrazione e l'aggancio si può riposizionare
+ *    rispetto alla punta, che resta ferma; al rilascio la nuova disposizione viene salvata;
+ *  - trascinare da un punto qualsiasi fuori dall'aggancio: sposta tutto lo strumento senza cancellare.
+ * Le coordinate sono quelle della vista (che coincide con l'anteprima).
+ */
+class EraserView(c: Context) : View(c) {
+    var radiusPx = 40f
+        set(v) { field = v; invalidate() }
+    var ox = 0f          // aggancio rispetto alla punta, in px
+    var oy = 0f
+    var onStart: (Float, Float) -> Unit = { _, _ -> }
+    var onMove: (Float, Float) -> Unit = { _, _ -> }
+    var onEnd: () -> Unit = {}
+    var onOffset: (Float, Float) -> Unit = { _, _ -> }
+
+    private val d = c.resources.displayMetrics.density
+    private val handleR = 28 * d
+    private val slop = 8 * d
+    private val holdMs = 300L
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var tx = -1f; private var ty = -1f          // punta
+    private var mode = 0                                // 0 riposo, 1 attesa, 2 cancella, 3 riposiziona aggancio, 4 sposta strumento
+    private var gx = 0f; private var gy = 0f            // scarto tra dito e centro dell'aggancio al momento del tocco
+    private var downX = 0f; private var downY = 0f
+    private var lastX = 0f; private var lastY = 0f
+    private val hold = Runnable {
+        if (mode == 1) { mode = 3; performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); invalidate() }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        if (tx < 0f && w > 0) { tx = w * 0.5f; ty = h * 0.45f }
+        clampTip()
+    }
+
+    private fun clampTip() { tx = tx.coerceIn(0f, max(1, width).toFloat()); ty = ty.coerceIn(0f, max(1, height).toFloat()) }
+
+    private fun clampOffset() {
+        val len = Math.hypot(ox.toDouble(), oy.toDouble()).toFloat()
+        val lo = 24 * d; val hi = 260 * d
+        if (len < 1f) { ox = -lo; oy = lo; return }
+        val k = len.coerceIn(lo, hi) / len
+        ox *= k; oy *= k
+    }
+
+    override fun onDraw(cv: Canvas) {
+        if (tx < 0f) return
+        val hx = tx + ox; val hy = ty + oy
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = 0x99000000.toInt(); cv.drawLine(tx, ty, hx, hy, p)
+        p.strokeWidth = 1.5f * d; p.color = 0xCCFFFFFF.toInt(); cv.drawLine(tx, ty, hx, hy, p)
+        p.style = Paint.Style.FILL; p.color = if (mode == 2) 0x40FF3B30 else 0x22FFFFFF; cv.drawCircle(tx, ty, radiusPx, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = 0xAA000000.toInt(); cv.drawCircle(tx, ty, radiusPx, p)
+        p.strokeWidth = 1.5f * d; p.color = Color.WHITE; cv.drawCircle(tx, ty, radiusPx, p)
+        cv.drawCircle(tx, ty, 2 * d, p)
+        val r = if (mode == 3) handleR * 1.2f else handleR
+        p.style = Paint.Style.FILL
+        p.color = when (mode) { 3 -> 0xE6FFB300.toInt(); 2 -> 0xCCFF3B30.toInt(); else -> 0x99FFFFFF.toInt() }
+        cv.drawCircle(hx, hy, r, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = 0x99000000.toInt(); cv.drawCircle(hx, hy, r, p)
+        p.strokeWidth = 1.5f * d; p.color = Color.WHITE; cv.drawCircle(hx, hy, r, p)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (tx < 0f) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent.requestDisallowInterceptTouchEvent(true)
+                val hx = tx + ox; val hy = ty + oy
+                downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
+                if (Math.hypot((e.x - hx).toDouble(), (e.y - hy).toDouble()) <= handleR * 1.5) {
+                    gx = hx - e.x; gy = hy - e.y
+                    mode = 1
+                    postDelayed(hold, holdMs)
+                } else mode = 4
+                invalidate()
+            }
+            MotionEvent.ACTION_MOVE -> when (mode) {
+                1 -> if (Math.hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()) > slop) {
+                    removeCallbacks(hold)
+                    mode = 2
+                    tx = e.x + gx - ox; ty = e.y + gy - oy; clampTip()
+                    onStart(tx, ty); invalidate()
+                }
+                2 -> { tx = e.x + gx - ox; ty = e.y + gy - oy; clampTip(); onMove(tx, ty); invalidate() }
+                3 -> { ox = e.x + gx - tx; oy = e.y + gy - ty; clampOffset(); invalidate() }
+                4 -> { tx += e.x - lastX; ty += e.y - lastY; clampTip(); lastX = e.x; lastY = e.y; invalidate() }
+                else -> {}
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(hold)
+                if (mode == 2) onEnd()
+                if (mode == 3) onOffset(ox, oy)
+                mode = 0; invalidate()
             }
         }
         return true
@@ -653,7 +757,9 @@ class MainActivity : Activity() {
     private var bkTau = 2.0
     private var bkB = 0.0
     private var bkEdge = 0.0
-    private var bkEditMode = 0                       // 0 = gomma spenta, 1 = piccola, 2 = grande
+    private var bkEraserOn = false                    // gomma a due elementi visibile e attiva
+    private var bkBrushBig = false
+    private var bkOutline = false                     // contorno della maschera sull'anteprima
     private val bkStrokes = ArrayList<FloatArray>()   // tratti conclusi: [raggio, u0, v0, u1, v1, ...]
     private var bkCur: ArrayList<Float>? = null       // tratto in corso
     private var bkPrevBusy = false
@@ -665,8 +771,12 @@ class MainActivity : Activity() {
     private lateinit var bkView: ImageView
     private lateinit var bkMsgV: TextView
     private lateinit var bkBox: LinearLayout
-    private lateinit var bkEditBar: LinearLayout
-    private lateinit var bkEditBtn: TextView
+    private lateinit var bkTopBox: LinearLayout      // il menu in alto della fotocamera (hdr + wrow)
+    private lateinit var bkEdBar: LinearLayout       // barra strumenti dell'editor, nello stesso spazio
+    private lateinit var bkEraserBtn: TextView
+    private lateinit var bkSizeBtn: TextView
+    private lateinit var bkOutlineBtn: TextView
+    private lateinit var bkEraserV: EraserView
     private lateinit var bkSliderT: BokehSlider
     private lateinit var bkSliderB: BokehSlider
     private lateinit var bkSliderM: BokehSlider
@@ -836,6 +946,13 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
+        // il menu in alto sta in un contenitore: in modalità editor viene nascosto (INVISIBLE, così il layout non cambia)
+        // e nello stesso spazio compare la barra strumenti
+        val topBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val topArea = FrameLayout(this)
+        topArea.addView(topBox, FrameLayout.LayoutParams(MP, WC))
+        root.addView(topArea, LinearLayout.LayoutParams(MP, WC))
+        bkTopBox = topBox
 
         val hdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -873,7 +990,7 @@ class MainActivity : Activity() {
         tvTime = chip("1:—").apply { gravity = Gravity.END }
         topChips.add(tvTime)
         hdr.addView(tvTime, LinearLayout.LayoutParams(0, WC, 1f))
-        root.addView(hdr, LinearLayout.LayoutParams(MP, WC))
+        topBox.addView(hdr, LinearLayout.LayoutParams(MP, WC))
 
         val wrow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -898,7 +1015,7 @@ class MainActivity : Activity() {
         wrow.addView(lampBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(6) })
         wrow.addView(flashBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(2) })
         wrowV = wrow
-        root.addView(wrow, LinearLayout.LayoutParams(MP, WC))
+        topBox.addView(wrow, LinearLayout.LayoutParams(MP, WC))
 
         stage = Stage(this).apply { clipChildren = false; setBackgroundColor(Color.BLACK); grab = { e -> windowHit(e) } }
         tv = AutoTex(this)
@@ -964,7 +1081,6 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
             isClickable = true
-            setOnTouchListener { _, e -> bkTouch(e) }
         }
         stage.addView(bkView, FrameLayout.LayoutParams(MP, MP))
         bkMsgV = TextView(this).apply {
@@ -983,22 +1099,37 @@ class MainActivity : Activity() {
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
-        fun pill(t: String) = TextView(this).apply {
-            text = t; setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC1C1C1E.toInt()) }
+        fun edBtn(t: String) = TextView(this).apply {
+            text = t; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            maxLines = 1; setPadding(dp(4), dp(11), dp(4), dp(11))
+            background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC2C2C2E.toInt()) }
         }
-        bkEditBtn = pill("GOMMA OFF").apply { setOnClickListener { bkCycleEdit() } }
-        val bkUndoBtn = pill("ANNULLA").apply {
+        bkEraserBtn = edBtn("GOMMA").apply { setOnClickListener { bkToggleEraser() } }
+        bkSizeBtn = edBtn("PICCOLA").apply { setOnClickListener { bkToggleSize() } }
+        bkOutlineBtn = edBtn("CONTORNO").apply { setOnClickListener { bkToggleOutline() } }
+        val bkUndoBtn = edBtn("ANNULLA").apply {
             setOnClickListener { bkUndo() }
             setOnLongClickListener { bkStrokes.clear(); bkCur = null; bkRequestPreview(); toast("Cancellazioni azzerate"); true }
         }
-        bkEditBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; visibility = View.GONE }
-        bkEditBar.addView(bkEditBtn, LinearLayout.LayoutParams(WC, WC))
-        bkEditBar.addView(bkUndoBtn, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(8) })
-        stage.addView(bkEditBar, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(12); topMargin = dp(12)
-        })
+        bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE }
+        for (b in listOf(bkEraserBtn, bkSizeBtn, bkOutlineBtn, bkUndoBtn))
+            bkEdBar.addView(b, LinearLayout.LayoutParams(0, WC, 1f).apply { marginStart = dp(4); marginEnd = dp(4) })
+        topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(8); rightMargin = dp(8) })
+
+        // gomma a due elementi: punta che cancella + aggancio per il dito; la disposizione si ricorda tra una sessione e l'altra
+        bkEraserV = EraserView(this).apply {
+            visibility = View.GONE
+            val left = prefs.getString("side", "l") == "l"
+            val dd = resources.displayMetrics.density
+            val sx = prefs.getFloat("bk_ox", Float.NaN); val sy = prefs.getFloat("bk_oy", Float.NaN)
+            if (!sx.isNaN() && !sy.isNaN()) { ox = sx * dd; oy = sy * dd }
+            else { ox = (if (left) -60f else 60f) * dd; oy = 90f * dd }        // proposta iniziale: punta in alto, di lato rispetto al dito
+            onStart = { x, y -> bkStrokeAdd(x, y) }
+            onMove = { x, y -> bkStrokeAdd(x, y) }
+            onEnd = { bkStrokeEnd() }
+            onOffset = { x, y -> prefs.edit().putFloat("bk_ox", x / dd).putFloat("bk_oy", y / dd).apply() }
+        }
+        stage.addView(bkEraserV, FrameLayout.LayoutParams(MP, MP))
 
         msgV = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 13f; visibility = View.GONE
@@ -2240,8 +2371,8 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---- gomma: cancellare a mano pezzi della maschera ----
-    private fun bkClearEdits() { bkStrokes.clear(); bkCur = null; bkEditMode = 0 }
+    // ---- gomma a due elementi: cancellare a mano pezzi della maschera ----
+    private fun bkClearEdits() { bkStrokes.clear(); bkCur = null; bkEraserOn = false }
 
     private fun bkStrokesSnapshot(): List<FloatArray> {
         val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
@@ -2249,20 +2380,35 @@ class MainActivity : Activity() {
         return l
     }
 
-    /** Barra gomma visibile solo in regolazione; con la gomma accesa i cursori si nascondono per liberare l'immagine. */
-    private fun bkApplyEditUi() {
-        val on = bkStage == 4
-        bkEditBar.visibility = if (on) View.VISIBLE else View.GONE
-        bkBox.visibility = if (on && bkEditMode == 0) View.VISIBLE else View.GONE
-        bkEditBtn.text = when (bkEditMode) { 1 -> "GOMMA PICCOLA"; 2 -> "GOMMA GRANDE"; else -> "GOMMA OFF" }
-        (bkEditBtn.background as GradientDrawable).setColor(if (bkEditMode == 0) 0xCC1C1C1E.toInt() else 0xE6C62828.toInt())
+    private fun bkBrushFrac() = if (bkBrushBig) 0.05f else 0.018f   // raggio come frazione del lato lungo dell'immagine
+
+    /** Raggio del pennello in pixel sullo schermo, secondo come l'immagine è adesso disegnata. */
+    private fun bkBrushPx(): Float {
+        val d = bkView.drawable ?: return dpf(18)
+        val m = FloatArray(9); bkView.imageMatrix.getValues(m)
+        return bkBrushFrac() * max(d.intrinsicWidth, d.intrinsicHeight) * m[Matrix.MSCALE_X]
     }
 
-    private fun bkCycleEdit() {
-        if (bkStage != 4) return
-        bkEditMode = (bkEditMode + 1) % 3
-        bkApplyEditUi()
+    /**
+     * Modalità editor: il menu in alto sparisce e al suo posto compare la barra strumenti. Con la gomma accesa
+     * i cursori si nascondono per liberare l'immagine e compare la gomma a due elementi.
+     */
+    private fun bkApplyEditUi() {
+        val on = bkStage == 4
+        bkTopBox.visibility = if (on) View.INVISIBLE else View.VISIBLE
+        bkEdBar.visibility = if (on) View.VISIBLE else View.GONE
+        bkBox.visibility = if (on && !bkEraserOn) View.VISIBLE else View.GONE
+        bkEraserV.visibility = if (on && bkEraserOn) View.VISIBLE else View.GONE
+        fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
+        look(bkEraserBtn, bkEraserOn, 0xE6C62828.toInt())
+        look(bkOutlineBtn, bkOutline, 0xE6B8860B.toInt())
+        bkSizeBtn.text = if (bkBrushBig) "GRANDE" else "PICCOLA"
+        bkEraserV.radiusPx = bkBrushPx()
     }
+
+    private fun bkToggleEraser() { if (bkStage != 4) return; bkEraserOn = !bkEraserOn; bkApplyEditUi() }
+    private fun bkToggleSize() { if (bkStage != 4) return; bkBrushBig = !bkBrushBig; bkApplyEditUi() }
+    private fun bkToggleOutline() { if (bkStage != 4) return; bkOutline = !bkOutline; bkApplyEditUi(); bkRequestPreview() }
 
     private fun bkUndo() {
         if (bkStage != 4 || bkStrokes.isEmpty()) return
@@ -2287,26 +2433,22 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun bkTouch(e: MotionEvent): Boolean {
-        if (bkStage != 4 || bkEditMode == 0) return false
-        val rad = if (bkEditMode == 1) 0.018f else 0.05f        // raggio come frazione del lato lungo dell'immagine
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                val p = bkViewToMask(e.x, e.y) ?: return true
-                var cur = bkCur
-                if (cur == null) { cur = ArrayList(); cur.add(rad); bkCur = cur }
-                val n = cur.size
-                if (n >= 3 && Math.abs(cur[n - 2] - p[0]) < 0.002f && Math.abs(cur[n - 1] - p[1]) < 0.002f) return true
-                cur.add(p[0]); cur.add(p[1])
-                bkRequestPreview()
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                bkCur?.let { if (it.size >= 3) bkStrokes.add(it.toFloatArray()) }
-                bkCur = null
-                bkRequestPreview()
-            }
-        }
-        return true
+    /** La punta della gomma (coordinate dello schermo) aggiunge un punto al tratto in corso. */
+    private fun bkStrokeAdd(x: Float, y: Float) {
+        if (bkStage != 4) return
+        val p = bkViewToMask(x, y) ?: return
+        var cur = bkCur
+        if (cur == null) { cur = ArrayList(); cur.add(bkBrushFrac()); bkCur = cur }
+        val n = cur.size
+        if (n >= 3 && Math.abs(cur[n - 2] - p[0]) < 0.002f && Math.abs(cur[n - 1] - p[1]) < 0.002f) return
+        cur.add(p[0]); cur.add(p[1])
+        bkRequestPreview()
+    }
+
+    private fun bkStrokeEnd() {
+        bkCur?.let { if (it.size >= 3) bkStrokes.add(it.toFloatArray()) }
+        bkCur = null
+        bkRequestPreview()
     }
 
     /** Anteprima ridotta: si accodano le richieste e si elabora sempre solo l'ultima posizione dei cursori. */
@@ -2320,13 +2462,14 @@ class MainActivity : Activity() {
         val b = bkB
         val edge = bkEdge
         val st = bkStrokesSnapshot()
+        val ol = bkOutline
         val ori = bkFocusOri
         bkExec.execute {
-            val bmp = try { job.preview(tau, b, edge, st) } catch (t: Throwable) { null }
+            val bmp = try { job.preview(tau, b, edge, st, ol) } catch (t: Throwable) { null }
             val rot = if (bmp != null) rotateBmp(bmp, ori) else null
             ui.post {
                 bkPrevBusy = false
-                if (gen == bkGen && bkStage == 4 && rot != null) bkView.setImageBitmap(rot)
+                if (gen == bkGen && bkStage == 4 && rot != null) { bkView.setImageBitmap(rot); bkEraserV.radiusPx = bkBrushPx() }
                 if (bkPrevAgain) { bkPrevAgain = false; bkRequestPreview() }
             }
         }
@@ -2389,7 +2532,9 @@ class MainActivity : Activity() {
                 bkView.setImageDrawable(null)
                 bkView.visibility = View.GONE
                 bkBox.visibility = View.GONE
-                bkEditBar.visibility = View.GONE
+                bkEdBar.visibility = View.GONE
+                bkEraserV.visibility = View.GONE
+                bkTopBox.visibility = View.VISIBLE
                 bkMsgV.visibility = View.GONE
             }
             bkRefreshIcons()
