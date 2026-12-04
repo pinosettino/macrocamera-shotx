@@ -656,6 +656,7 @@ class MainActivity : Activity() {
     private var bkEraserMode = 0                      // 0 = gomma spenta, 1 = meno (cancella), 2 = più (aggiunge maschera)
     private var bkBrushBig = false
     private var bkOutline = false                     // contorno della maschera sull'anteprima
+    private var bkTint = false                        // tinta rossa sulle zone sostituite dallo sfondo (anteprima)
     private val bkStrokes = ArrayList<FloatArray>()   // tratti conclusi: [raggio, u0, v0, u1, v1, ...]
     private var bkCur: ArrayList<Float>? = null       // tratto in corso
     private var bkPrevBusy = false
@@ -673,6 +674,8 @@ class MainActivity : Activity() {
     private lateinit var bkPlusBtn: TextView
     private lateinit var bkSizeBtn: TextView
     private lateinit var bkOutlineBtn: TextView
+    private lateinit var bkTintBtn: TextView
+    private lateinit var bkTopArea: FrameLayout
     private lateinit var bkSliderT: BokehSlider
     private lateinit var bkSliderB: BokehSlider
     private lateinit var bkSliderM: BokehSlider
@@ -849,6 +852,7 @@ class MainActivity : Activity() {
         topArea.addView(topBox, FrameLayout.LayoutParams(MP, WC))
         root.addView(topArea, LinearLayout.LayoutParams(MP, WC))
         bkTopBox = topBox
+        bkTopArea = topArea
 
         val hdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -997,21 +1001,33 @@ class MainActivity : Activity() {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
         fun edBtn(t: String) = TextView(this).apply {
-            text = t; setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            text = t; setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             maxLines = 1; setPadding(dp(4), dp(11), dp(4), dp(11))
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC2C2C2E.toInt()) }
         }
-        bkMinusBtn = edBtn("GOMMA −").apply { setOnClickListener { bkSetEraser(1) } }
-        bkPlusBtn = edBtn("GOMMA +").apply { setOnClickListener { bkSetEraser(2) } }
+        // segno + / − in grande davanti alla scritta, così si vede subito quale gomma è quale
+        fun sym(t: TextView, mark: String, label: String) {
+            val sp = android.text.SpannableString("$mark  $label")
+            sp.setSpan(android.text.style.RelativeSizeSpan(1.7f), 0, mark.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            t.text = sp
+        }
+        bkMinusBtn = edBtn("").apply { sym(this, "−", "GOMMA"); setOnClickListener { bkSetEraser(1) } }
+        bkPlusBtn = edBtn("").apply { sym(this, "+", "GOMMA"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("PICCOLA").apply { setOnClickListener { bkToggleSize() } }
         bkOutlineBtn = edBtn("CONTORNO").apply { setOnClickListener { bkToggleOutline() } }
+        bkTintBtn = edBtn("ROSSO").apply { setOnClickListener { bkToggleTint() } }
         val bkUndoBtn = edBtn("ANNULLA").apply {
             setOnClickListener { bkUndo() }
             setOnLongClickListener { bkStrokes.clear(); bkCur = null; bkRequestPreview(); toast("Ritocchi azzerati"); true }
         }
-        bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE }
-        for (b in listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkOutlineBtn, bkUndoBtn))
-            bkEdBar.addView(b, LinearLayout.LayoutParams(0, WC, 1f).apply { marginStart = dp(2); marginEnd = dp(2) })
+        fun edRow(vararg bs: TextView) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            for (b in bs) addView(b, LinearLayout.LayoutParams(0, MP, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
+        }
+        // due righe di pulsanti grandi nello spazio del menu in alto
+        bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        bkEdBar.addView(edRow(bkMinusBtn, bkPlusBtn, bkSizeBtn), LinearLayout.LayoutParams(MP, 0, 1f))
+        bkEdBar.addView(edRow(bkOutlineBtn, bkTintBtn, bkUndoBtn), LinearLayout.LayoutParams(MP, 0, 1f))
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
 
@@ -2279,6 +2295,8 @@ class MainActivity : Activity() {
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie maschera
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
         look(bkOutlineBtn, bkOutline, 0xE6B8860B.toInt())
+        look(bkTintBtn, bkTint, 0xE6C62828.toInt())
+        bkTopArea.minimumHeight = if (on) dp(84) else 0              // spazio sufficiente per le due righe di pulsanti
         bkSizeBtn.text = if (bkBrushBig) "GRANDE" else "PICCOLA"
     }
 
@@ -2290,6 +2308,7 @@ class MainActivity : Activity() {
     }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushBig = !bkBrushBig; bkApplyEditUi() }
     private fun bkToggleOutline() { if (bkStage != 4) return; bkOutline = !bkOutline; bkApplyEditUi(); bkRequestPreview() }
+    private fun bkToggleTint() { if (bkStage != 4) return; bkTint = !bkTint; bkApplyEditUi(); bkRequestPreview() }
 
     private fun bkUndo() {
         if (bkStage != 4 || bkStrokes.isEmpty()) return
@@ -2350,9 +2369,10 @@ class MainActivity : Activity() {
         val edge = bkEdge
         val st = bkStrokesSnapshot()
         val ol = bkOutline
+        val tn = bkTint
         val ori = bkFocusOri
         bkExec.execute {
-            val bmp = try { job.preview(tau, b, edge, st, ol) } catch (t: Throwable) { null }
+            val bmp = try { job.preview(tau, b, edge, st, ol, tn) } catch (t: Throwable) { null }
             val rot = if (bmp != null) rotateBmp(bmp, ori) else null
             ui.post {
                 bkPrevBusy = false

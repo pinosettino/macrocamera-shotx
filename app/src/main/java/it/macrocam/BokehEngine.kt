@@ -44,6 +44,7 @@ import kotlin.math.sqrt
 
 private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfocatura e alpha
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
+private const val TINT = 0.5            // intensità massima della tinta rossa (anteprima) sulle zone sostituite dallo sfondo
 private const val EDGE_MAX = 14.0       // M=1 -> sfocatura del bordo della maschera: sigma 1 + 14 px a risoluzione LAVORO (~1.4% del lato lungo)
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
@@ -414,6 +415,9 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         return fr
     }
 
+    /** La foto a fuoco allineata al fondo, alla stessa dimensione dell'anteprima (serve solo alla tinta rossa). */
+    fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
+
     fun renderBand(fr: Frame, aw: Mat, bFrac: Double, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat) {
         scoped {
             val alpha = mat(); sampleBand(aw, W, H, x0, y0, bandW, bandH, alpha)
@@ -526,6 +530,30 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return aw
     }
 
+    /**
+     * Vista "rosso": al posto dell'anteprima mostra la foto a fuoco, tinta di rosso (fino a TINT) in proporzione a quanto
+     * ogni zona è fuori maschera, cioè sostituita dallo sfondo. Così si vede cosa c'è sotto la sfocatura.
+     */
+    private fun drawTint(out: Mat, aw: Mat, c: Composer) {
+        scoped {
+            val big = mat(); Imgproc.resize(aw, big, Size(out.cols().toDouble(), out.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            val w8 = mat(); big.convertTo(w8, CvType.CV_8U, -255.0 * TINT, 255.0 * TINT)      // TINT * (1 - alpha), scalato a 0..255
+            val fo = mat(); c.warpFocus(fo)                                                   // foto a fuoco, 8 bit BGR, stessa dimensione di out
+            val n = out.total().toInt()
+            val px = ByteArray(n * 3); fo.get(0, 0, px)
+            val wt = ByteArray(n); w8.get(0, 0, wt)
+            for (i in 0 until n) {
+                val t = wt[i].toInt() and 255
+                if (t == 0) continue
+                val k = 255 - t; val j = i * 3                                                // pixel BGR
+                px[j] = (((px[j].toInt() and 255) * k) / 255).toByte()
+                px[j + 1] = (((px[j + 1].toInt() and 255) * k) / 255).toByte()
+                px[j + 2] = (((px[j + 2].toInt() and 255) * k + 255 * t) / 255).toByte()
+            }
+            out.put(0, 0, px)
+        }
+    }
+
     /** Contorno leggero della maschera (alpha = 0.5, comprese le cancellazioni a mano), mescolato al 75% sull'anteprima. */
     private fun drawOutline(out: Mat, aw: Mat) {
         scoped {
@@ -604,7 +632,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, outline: Boolean = false): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, outline: Boolean = false, tint: Boolean = false): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val aw = makeAlpha(s, tau, edgeCursor, strokes)
@@ -615,7 +643,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         try {
             fr = c.build(aw, bf)
             c.renderBand(fr, aw, bf, 0, 0, c.W, c.H, out)
-            if (outline) drawOutline(out, aw)                    // solo nell'anteprima, mai nella foto finale
+            if (tint) drawTint(out, aw, c)                        // tinta e contorno: solo nell'anteprima, mai nella foto finale
+            if (outline) drawOutline(out, aw)
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)
