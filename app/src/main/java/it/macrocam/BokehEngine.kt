@@ -42,6 +42,7 @@ import kotlin.math.sqrt
 
 private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfocatura e alpha
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
+private const val EDGE_MAX = 14.0       // M=1 -> sfocatura del bordo della maschera: sigma 1 + 14 px a risoluzione LAVORO (~1.4% del lato lungo)
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
 object BokehEngine {
@@ -275,7 +276,7 @@ private fun keepLarge(m: Mat, amin: Int, sc: Scope): Mat {
 }
 
 /** Opacità graduale della foto a fuoco alla risoluzione di lavoro (dipende da T, costa pochi ms). Chi chiama rilascia. */
-private fun alphaWork(s: Mat, tau: Double): Mat {
+private fun alphaWork(s: Mat, tau: Double, edge: Double = 1.0): Mat {
     val out = Mat()
     scoped {
         val lo = tau * 0.6; val hi = tau * 1.4; val dd = hi - lo
@@ -290,7 +291,7 @@ private fun alphaWork(s: Mat, tau: Double): Mat {
         val gf = mat(); gate.convertTo(gf, CvType.CV_32F, 1.0 / 255.0, 0.0)
         val gb = mat(); blur(gf, gb, 3.0)
         val ag = mat(); Core.multiply(a, gb, ag)
-        blur(ag, out, 1.0); clip(out, 0.0, 1.0)
+        blur(ag, out, edge); clip(out, 0.0, 1.0)                        // edge = sigma di sfumatura del bordo (1.0 = comportamento originale)
     }
     return out
 }
@@ -470,6 +471,41 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Sfocatura gaussiana aggiuntiva (frazione del lato lungo) per la posizione b del cursore.
      *  Ampiezza FISSA, indipendente da quanto la seconda foto risulti sfocata: così il cursore ha sempre un effetto visibile. */
+    /** Cursore M (0..1) -> sigma di sfumatura del bordo. Quadratico: più fine vicino a 0, dove 0 = comportamento originale. */
+    private fun edgeSigma(v: Double): Double = 1.0 + EDGE_MAX * v * v
+
+    /**
+     * Maschera finale = maschera automatica (dipende da T e M) x livello delle cancellazioni a mano.
+     * Ogni tratto è [raggio, u0, v0, u1, v1, ...] con coordinate normalizzate 0..1 nell'orientamento del sensore
+     * e raggio come frazione del lato lungo. Il livello viene ridisegnato a ogni chiamata (pochi ms), quindi non
+     * c'è stato condiviso tra thread. Le cancellazioni restano valide anche quando si muove T. Chi chiama rilascia.
+     */
+    private fun makeAlpha(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?): Mat {
+        val edge = edgeSigma(edgeCursor)
+        val aw = alphaWork(s, tau, edge)
+        if (strokes.isNullOrEmpty()) return aw
+        scoped {
+            val um = track(Mat(aw.rows(), aw.cols(), CvType.CV_32F, Scalar(1.0)))
+            val wpx = aw.cols().toDouble(); val hpx = aw.rows().toDouble(); val lato = max(wpx, hpx)
+            for (st in strokes) {
+                if (st.size < 3) continue
+                val rad = max(1.0, st[0] * lato)
+                val th = max(1, (2 * rad).roundToInt())
+                var prev: Point? = null
+                var i = 1
+                while (i + 1 < st.size) {
+                    val p = Point(st[i] * wpx, st[i + 1] * hpx)
+                    Imgproc.circle(um, p, rad.roundToInt(), Scalar(0.0), -1)
+                    if (prev != null) Imgproc.line(um, prev, p, Scalar(0.0), th)
+                    prev = p; i += 2
+                }
+            }
+            val ub = mat(); blur(um, ub, max(2.0, edge))          // bordo del pennello: almeno 2 px, poi segue il cursore M
+            Core.multiply(aw, ub, aw); clip(aw, 0.0, 1.0)
+        }
+        return aw
+    }
+
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
         return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.5)
@@ -531,10 +567,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
-        val aw = alphaWork(s, tau)
+        val aw = makeAlpha(s, tau, edgeCursor, strokes)
         val bf = extraFrac(bCursor)
         var fr: Frame? = null
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
@@ -552,7 +588,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
-    fun renderFinal(tau: Double, bCursor: Double): ByteArray? {
+    fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null): ByteArray? {
         val s = sMap ?: return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
@@ -563,7 +599,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val rx = f.cols().toDouble() / p.cols(); val ry = f.rows().toDouble() / p.rows()
             val wF = doubleArrayOf(wPrev[0], wPrev[1], wPrev[2] * rx, wPrev[3], wPrev[4], wPrev[5] * ry)
             c = Composer(f, g, wF, sbFrac)
-            aw = alphaWork(s, tau)
+            aw = makeAlpha(s, tau, edgeCursor, strokes)
             val bf = extraFrac(bCursor)
             fr = c.build(aw, bf)
             out = Mat(c.H, c.W, CvType.CV_8UC3)

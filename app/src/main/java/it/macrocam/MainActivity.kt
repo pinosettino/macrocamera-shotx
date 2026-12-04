@@ -652,6 +652,10 @@ class MainActivity : Activity() {
     private var bkJob: BokehJob? = null
     private var bkTau = 2.0
     private var bkB = 0.0
+    private var bkEdge = 0.0
+    private var bkEditMode = 0                       // 0 = gomma spenta, 1 = piccola, 2 = grande
+    private val bkStrokes = ArrayList<FloatArray>()   // tratti conclusi: [raggio, u0, v0, u1, v1, ...]
+    private var bkCur: ArrayList<Float>? = null       // tratto in corso
     private var bkPrevBusy = false
     private var bkPrevAgain = false
     private val bkExec: ExecutorService = Executors.newSingleThreadExecutor()
@@ -661,8 +665,11 @@ class MainActivity : Activity() {
     private lateinit var bkView: ImageView
     private lateinit var bkMsgV: TextView
     private lateinit var bkBox: LinearLayout
+    private lateinit var bkEditBar: LinearLayout
+    private lateinit var bkEditBtn: TextView
     private lateinit var bkSliderT: BokehSlider
     private lateinit var bkSliderB: BokehSlider
+    private lateinit var bkSliderM: BokehSlider
     private val bkClic by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_clic) }
     private val bkSaveBmp by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_save) }
 
@@ -957,6 +964,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
             isClickable = true
+            setOnTouchListener { _, e -> bkTouch(e) }
         }
         stage.addView(bkView, FrameLayout.LayoutParams(MP, MP))
         bkMsgV = TextView(this).apply {
@@ -967,11 +975,29 @@ class MainActivity : Activity() {
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
         bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkB = v.toDouble(); bkRequestPreview() } }
         bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
+        bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkRequestPreview() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderT, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
+        })
+        fun pill(t: String) = TextView(this).apply {
+            text = t; setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC1C1C1E.toInt()) }
+        }
+        bkEditBtn = pill("GOMMA OFF").apply { setOnClickListener { bkCycleEdit() } }
+        val bkUndoBtn = pill("ANNULLA").apply {
+            setOnClickListener { bkUndo() }
+            setOnLongClickListener { bkStrokes.clear(); bkCur = null; bkRequestPreview(); toast("Cancellazioni azzerate"); true }
+        }
+        bkEditBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; visibility = View.GONE }
+        bkEditBar.addView(bkEditBtn, LinearLayout.LayoutParams(WC, WC))
+        bkEditBar.addView(bkUndoBtn, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(8) })
+        stage.addView(bkEditBar, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(12); topMargin = dp(12)
         })
 
         msgV = TextView(this).apply {
@@ -2109,6 +2135,8 @@ class MainActivity : Activity() {
         bkBgBytes = null
         bkTau = 2.0
         bkB = 0.0
+        bkEdge = 0.0
+        bkClearEdits()
         bkGen++
         bkMsg("Bokeh: primo scatto…")
         bkRefreshIcons()
@@ -2200,13 +2228,85 @@ class MainActivity : Activity() {
                 bkStage = 4
                 bkSliderT.f = 0.5f
                 bkSliderB.f = 0f
+                bkSliderM.f = 0f
+                bkEdge = 0.0
+                bkClearEdits()
                 bkMsgV.visibility = View.GONE
-                bkBox.visibility = View.VISIBLE
+                bkApplyEditUi()
                 toast(job.diag)
                 bkRefreshIcons()
                 bkRequestPreview()
             }
         }
+    }
+
+    // ---- gomma: cancellare a mano pezzi della maschera ----
+    private fun bkClearEdits() { bkStrokes.clear(); bkCur = null; bkEditMode = 0 }
+
+    private fun bkStrokesSnapshot(): List<FloatArray> {
+        val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
+        bkCur?.let { if (it.size >= 3) l.add(it.toFloatArray()) }
+        return l
+    }
+
+    /** Barra gomma visibile solo in regolazione; con la gomma accesa i cursori si nascondono per liberare l'immagine. */
+    private fun bkApplyEditUi() {
+        val on = bkStage == 4
+        bkEditBar.visibility = if (on) View.VISIBLE else View.GONE
+        bkBox.visibility = if (on && bkEditMode == 0) View.VISIBLE else View.GONE
+        bkEditBtn.text = when (bkEditMode) { 1 -> "GOMMA PICCOLA"; 2 -> "GOMMA GRANDE"; else -> "GOMMA OFF" }
+        (bkEditBtn.background as GradientDrawable).setColor(if (bkEditMode == 0) 0xCC1C1C1E.toInt() else 0xE6C62828.toInt())
+    }
+
+    private fun bkCycleEdit() {
+        if (bkStage != 4) return
+        bkEditMode = (bkEditMode + 1) % 3
+        bkApplyEditUi()
+    }
+
+    private fun bkUndo() {
+        if (bkStage != 4 || bkStrokes.isEmpty()) return
+        bkStrokes.removeAt(bkStrokes.size - 1)
+        bkRequestPreview()
+    }
+
+    /** Punto dello schermo -> coordinate normalizzate 0..1 della maschera (orientamento del sensore), null se fuori dall'immagine. */
+    private fun bkViewToMask(x: Float, y: Float): FloatArray? {
+        val d = bkView.drawable ?: return null
+        val inv = Matrix()
+        if (!bkView.imageMatrix.invert(inv)) return null
+        val p = floatArrayOf(x, y)
+        inv.mapPoints(p)
+        val ur = p[0] / d.intrinsicWidth; val vr = p[1] / d.intrinsicHeight
+        if (ur < 0f || ur > 1f || vr < 0f || vr > 1f) return null
+        return when (((bkFocusOri % 360) + 360) % 360) {      // inverso di rotateBmp(bmp, bkFocusOri)
+            90 -> floatArrayOf(vr, 1f - ur)
+            180 -> floatArrayOf(1f - ur, 1f - vr)
+            270 -> floatArrayOf(1f - vr, ur)
+            else -> floatArrayOf(ur, vr)
+        }
+    }
+
+    private fun bkTouch(e: MotionEvent): Boolean {
+        if (bkStage != 4 || bkEditMode == 0) return false
+        val rad = if (bkEditMode == 1) 0.018f else 0.05f        // raggio come frazione del lato lungo dell'immagine
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                val p = bkViewToMask(e.x, e.y) ?: return true
+                var cur = bkCur
+                if (cur == null) { cur = ArrayList(); cur.add(rad); bkCur = cur }
+                val n = cur.size
+                if (n >= 3 && Math.abs(cur[n - 2] - p[0]) < 0.002f && Math.abs(cur[n - 1] - p[1]) < 0.002f) return true
+                cur.add(p[0]); cur.add(p[1])
+                bkRequestPreview()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                bkCur?.let { if (it.size >= 3) bkStrokes.add(it.toFloatArray()) }
+                bkCur = null
+                bkRequestPreview()
+            }
+        }
+        return true
     }
 
     /** Anteprima ridotta: si accodano le richieste e si elabora sempre solo l'ultima posizione dei cursori. */
@@ -2218,9 +2318,11 @@ class MainActivity : Activity() {
         val gen = bkGen
         val tau = bkTau
         val b = bkB
+        val edge = bkEdge
+        val st = bkStrokesSnapshot()
         val ori = bkFocusOri
         bkExec.execute {
-            val bmp = try { job.preview(tau, b) } catch (t: Throwable) { null }
+            val bmp = try { job.preview(tau, b, edge, st) } catch (t: Throwable) { null }
             val rot = if (bmp != null) rotateBmp(bmp, ori) else null
             ui.post {
                 bkPrevBusy = false
@@ -2238,12 +2340,14 @@ class MainActivity : Activity() {
         val ori = bkFocusOri
         val tau = bkTau
         val b = bkB
+        val edge = bkEdge
+        val st = bkStrokesSnapshot()
         bkStage = 5
-        bkBox.visibility = View.GONE
+        bkApplyEditUi()
         bkMsg("Salvataggio…")
         bkRefreshIcons()
         bkExec.execute {
-            val out = job.renderFinal(tau, b)
+            val out = job.renderFinal(tau, b, edge, st)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val uriF = try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
@@ -2285,6 +2389,7 @@ class MainActivity : Activity() {
                 bkView.setImageDrawable(null)
                 bkView.visibility = View.GONE
                 bkBox.visibility = View.GONE
+                bkEditBar.visibility = View.GONE
                 bkMsgV.visibility = View.GONE
             }
             bkRefreshIcons()
