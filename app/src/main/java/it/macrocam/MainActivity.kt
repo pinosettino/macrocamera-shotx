@@ -2464,7 +2464,12 @@ class MainActivity : Activity() {
         val tn = bkTint
         val ori = bkFocusOri
         bkExec.execute {
-            val bmp = try { job.preview(tau, b, edge, st, tn) } catch (t: Throwable) { null }
+            val bmp = try { job.preview(tau, b, edge, st, tint = tn) } catch (t: Throwable) {
+                // niente più errori muti: se l'anteprima fallisce lo si vede (e finisce nel log)
+                android.util.Log.e("Bokeh", "errore anteprima", t)
+                ui.post { toast("Anteprima: ${t.javaClass.simpleName} ${t.message ?: ""}") }
+                null
+            }
             val rot = if (bmp != null) rotateBmp(bmp, ori) else null
             ui.post {
                 bkPrevBusy = false

@@ -9,7 +9,6 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.MatOfInt
-import org.opencv.core.MatOfPoint
 import org.opencv.core.Rect
 import org.opencv.core.Point
 import org.opencv.core.Scalar
@@ -554,23 +553,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
-    /** Contorno leggero della maschera (alpha = 0.5, comprese le cancellazioni a mano), mescolato al 75% sull'anteprima. */
-    private fun drawOutline(out: Mat, aw: Mat) {
-        scoped {
-            val bin = mat(); Core.compare(aw, Scalar(0.5), bin, Core.CMP_GT)
-            val big = mat(); Imgproc.resize(bin, big, Size(out.cols().toDouble(), out.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            Imgproc.threshold(big, big, 127.0, 255.0, Imgproc.THRESH_BINARY)
-            val contours = ArrayList<MatOfPoint>()
-            Imgproc.findContours(big, contours, track(Mat()), Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
-            val keep = contours.filter { Imgproc.contourArea(it) > 40.0 }      // via i puntini
-            val ov = mat(); out.copyTo(ov)
-            val th = max(1, (out.cols() / 600.0).roundToInt())
-            Imgproc.drawContours(ov, keep, -1, Scalar(0.0, 235.0, 255.0), th, Imgproc.LINE_AA)   // giallo (BGR)
-            Core.addWeighted(out, 0.25, ov, 0.75, 0.0, out)
-            contours.forEach { it.release() }
-        }
-    }
-
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
         return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.5)
@@ -632,7 +614,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, outline: Boolean = false, tint: Boolean = false): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, tint: Boolean = false): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val aw = makeAlpha(s, tau, edgeCursor, strokes)
@@ -643,8 +625,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         try {
             fr = c.build(aw, bf)
             c.renderBand(fr, aw, bf, 0, 0, c.W, c.H, out)
-            if (tint) drawTint(out, aw, c)                        // tinta e contorno: solo nell'anteprima, mai nella foto finale
-            if (outline) drawOutline(out, aw)
+            if (tint) drawTint(out, aw, c)                        // la vista rossa è solo nell'anteprima, mai nella foto finale
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)
