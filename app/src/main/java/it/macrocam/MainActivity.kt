@@ -91,7 +91,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 39 · filtro bokeh: pennello a livelli di sfocatura"
+private const val BUILD_TAG = "build 40 · filtro bokeh: pennello S, M, L"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -656,7 +656,7 @@ class MainActivity : Activity() {
     private var bkEdge = 0.0
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge maschera), 3 = livello di sfocatura
     private var bkLevel = 0.5f                        // tono scelto per il pennello LIVELLO: 0 = nitido, 1 = sfocatura piena
-    private var bkBrushBig = false
+    private var bkBrushSize = 1                       // 0 = S, 1 = M, 2 = L
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
     private var bkTx = 0f; private var bkTy = 0f      // posizione dell'immagine sullo schermo
     private var bkMulti = false                       // nel gesto in corso è comparso un secondo dito
@@ -1005,7 +1005,7 @@ class MainActivity : Activity() {
         bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkB = v.toDouble(); bkRequestPreview() } }
         bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
         bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkRequestPreview() } }
-        bkSliderL = BokehSlider(this, "L").apply { f = 0.5f; onChange = { v -> bkLevel = v; bkLevelLook() } }
+        bkSliderL = BokehSlider(this, "V").apply { f = 0.5f; onChange = { v -> bkLevel = v; bkLevelLook() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkBox.addView(bkSliderL, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
@@ -1020,16 +1020,10 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC2C2C2E.toInt()) }
         }
         // gomme: segno + / − grande sopra, scritta piccola sotto
-        fun sym(t: TextView, mark: String, label: String = "GOMMA") {
-            val sp = android.text.SpannableString("$mark\n$label")
-            sp.setSpan(android.text.style.RelativeSizeSpan(2.1f), 0, mark.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sp.setSpan(android.text.style.RelativeSizeSpan(0.62f), mark.length + 1, sp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            t.maxLines = 2; t.setLineSpacing(0f, 0.85f); t.text = sp
-        }
-        bkMinusBtn = edBtn("").apply { sym(this, "−"); setOnClickListener { bkSetEraser(1) } }
-        bkPlusBtn = edBtn("").apply { sym(this, "+"); setOnClickListener { bkSetEraser(2) } }
-        bkLevelBtn = edBtn("").apply { sym(this, "L", "LIVELLO"); setOnClickListener { bkSetEraser(3) } }
-        bkSizeBtn = edBtn("PICCOLA").apply { setOnClickListener { bkToggleSize() } }
+        bkMinusBtn = edBtn("").apply { bkSym(this, "−"); setOnClickListener { bkSetEraser(1) } }
+        bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
+        bkLevelBtn = edBtn("").apply { bkSym(this, "V", "LIVELLO"); setOnClickListener { bkSetEraser(3) } }
+        bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
         bkTintBtn = edBtn("ROSSO").apply { setOnClickListener { bkToggleTint() } }
         val bkUndoBtn = edBtn("ANNULLA").apply {
             setOnClickListener { bkUndo() }
@@ -2334,7 +2328,7 @@ class MainActivity : Activity() {
         val m = FloatArray(9); bkView.imageMatrix.getValues(m)
         val lungo = max(d.intrinsicWidth, d.intrinsicHeight) * m[Matrix.MSCALE_X]
         if (lungo <= 0f) return 0.01f
-        return ((if (bkBrushBig) dpf(26) else dpf(10)) / lungo).coerceIn(0.0004f, 0.2f)
+        return ((when (bkBrushSize) { 0 -> dpf(4); 1 -> dpf(10); else -> dpf(26) }) / lungo).coerceIn(0.0004f, 0.2f)
     }
 
     /**
@@ -2354,10 +2348,20 @@ class MainActivity : Activity() {
         bkLevelLook()
         look(bkTintBtn, bkTint, 0xE6C62828.toInt())
         bkTopArea.minimumHeight = if (on) dp(60) else 0              // spazio sufficiente per la riga di pulsanti
-        bkSizeBtn.text = if (bkBrushBig) "GRANDE" else "PICCOLA"
+        bkSizeLook()
         if (!on) { bkZoom = 1f; bkTx = 0f; bkTy = 0f }
         bkApplyMatrix()
     }
+
+    /** Pulsante a due righe: segno grande sopra, scritta piccola sotto. */
+    private fun bkSym(t: TextView, mark: String, label: String = "GOMMA") {
+        val sp = android.text.SpannableString("$mark\n$label")
+        sp.setSpan(android.text.style.RelativeSizeSpan(2.1f), 0, mark.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sp.setSpan(android.text.style.RelativeSizeSpan(0.62f), mark.length + 1, sp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        t.maxLines = 2; t.setLineSpacing(0f, 0.85f); t.text = sp
+    }
+
+    private fun bkSizeLook() = bkSym(bkSizeBtn, "SML".substring(bkBrushSize, bkBrushSize + 1), "PENNELLO")
 
     /** Con il pennello attivo il pulsante LIVELLO mostra il tono scelto: grigio = nitido, rosso pieno = sfocatura piena. */
     private fun bkLevelLook() {
@@ -2374,7 +2378,7 @@ class MainActivity : Activity() {
         if (bkEraserMode == 3 && !bkTint) { bkTint = true; bkRequestPreview() }   // col pennello LIVELLO si parte vedendo il rosso
         bkApplyEditUi()
     }
-    private fun bkToggleSize() { if (bkStage != 4) return; bkBrushBig = !bkBrushBig; bkApplyEditUi() }
+    private fun bkToggleSize() { if (bkStage != 4) return; bkBrushSize = (bkBrushSize + 1) % 3; bkApplyEditUi() }
     private fun bkToggleTint() { if (bkStage != 4) return; bkTint = !bkTint; bkApplyEditUi(); bkRequestPreview() }
 
     private fun bkUndo() {

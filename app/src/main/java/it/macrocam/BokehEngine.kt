@@ -578,7 +578,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 if (prev != null) Imgproc.line(m, prev, p, Scalar(1.0), th)
                 prev = p; i += 2
             }
-            val mb = mat(); blur(m, mb, sg)
+            // col pennello piccolo la sfumatura si riduce, altrimenti il segno resterebbe sbiadito
+            val mb = mat(); blur(m, mb, minOf(sg, max(0.7, rad * 0.6)))
             val inv = mat(); mb.convertTo(inv, CvType.CV_32F, -1.0, 1.0)        // 1 - m
             Core.multiply(sub, inv, sub)                                         // dst * (1 - m)
             if (value > 0.0) {
