@@ -91,7 +91,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 38 · filtro bokeh: due scatti, cursori B e T, ESC e SAVE"
+private const val BUILD_TAG = "build 39 · filtro bokeh: pennello a livelli di sfocatura"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -654,7 +654,8 @@ class MainActivity : Activity() {
     private var bkTau = 2.0
     private var bkB = 0.0
     private var bkEdge = 0.0
-    private var bkEraserMode = 0                      // 0 = gomma spenta, 1 = meno (cancella), 2 = più (aggiunge maschera)
+    private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge maschera), 3 = livello di sfocatura
+    private var bkLevel = 0.5f                        // tono scelto per il pennello LIVELLO: 0 = nitido, 1 = sfocatura piena
     private var bkBrushBig = false
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
     private var bkTx = 0f; private var bkTy = 0f      // posizione dell'immagine sullo schermo
@@ -684,6 +685,8 @@ class MainActivity : Activity() {
     private lateinit var bkSliderT: BokehSlider
     private lateinit var bkSliderB: BokehSlider
     private lateinit var bkSliderM: BokehSlider
+    private lateinit var bkSliderL: BokehSlider
+    private lateinit var bkLevelBtn: TextView
     private val bkClic by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_clic) }
     private val bkSaveBmp by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_save) }
 
@@ -1002,7 +1005,9 @@ class MainActivity : Activity() {
         bkSliderB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkB = v.toDouble(); bkRequestPreview() } }
         bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
         bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkRequestPreview() } }
+        bkSliderL = BokehSlider(this, "L").apply { f = 0.5f; onChange = { v -> bkLevel = v; bkLevelLook() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        bkBox.addView(bkSliderL, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderT, LinearLayout.LayoutParams(MP, dp(52)))
@@ -1010,19 +1015,20 @@ class MainActivity : Activity() {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
         fun edBtn(t: String) = TextView(this).apply {
-            text = t; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            text = t; setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             maxLines = 1; setPadding(dp(4), dp(2), dp(4), dp(2))
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC2C2C2E.toInt()) }
         }
         // gomme: segno + / − grande sopra, scritta piccola sotto
-        fun sym(t: TextView, mark: String) {
-            val sp = android.text.SpannableString("$mark\nGOMMA")
+        fun sym(t: TextView, mark: String, label: String = "GOMMA") {
+            val sp = android.text.SpannableString("$mark\n$label")
             sp.setSpan(android.text.style.RelativeSizeSpan(2.1f), 0, mark.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sp.setSpan(android.text.style.RelativeSizeSpan(0.62f), mark.length + 1, sp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             t.maxLines = 2; t.setLineSpacing(0f, 0.85f); t.text = sp
         }
         bkMinusBtn = edBtn("").apply { sym(this, "−"); setOnClickListener { bkSetEraser(1) } }
         bkPlusBtn = edBtn("").apply { sym(this, "+"); setOnClickListener { bkSetEraser(2) } }
+        bkLevelBtn = edBtn("").apply { sym(this, "L", "LIVELLO"); setOnClickListener { bkSetEraser(3) } }
         bkSizeBtn = edBtn("PICCOLA").apply { setOnClickListener { bkToggleSize() } }
         bkTintBtn = edBtn("ROSSO").apply { setOnClickListener { bkToggleTint() } }
         val bkUndoBtn = edBtn("ANNULLA").apply {
@@ -1031,9 +1037,9 @@ class MainActivity : Activity() {
         }
         // una sola riga, centrata nello spazio del menu in alto
         bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE }
-        val pesi = floatArrayOf(1f, 1f, 1.5f, 1.2f, 1.5f)
-        listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, bkUndoBtn).forEachIndexed { i, b ->
-            bkEdBar.addView(b, LinearLayout.LayoutParams(0, dp(52), pesi[i]).apply { marginStart = dp(3); marginEnd = dp(3) })
+        val pesi = floatArrayOf(1f, 1f, 1.2f, 1.4f, 1.1f, 1.4f)
+        listOf(bkMinusBtn, bkPlusBtn, bkLevelBtn, bkSizeBtn, bkTintBtn, bkUndoBtn).forEachIndexed { i, b ->
+            bkEdBar.addView(b, LinearLayout.LayoutParams(0, dp(52), pesi[i]).apply { marginStart = dp(2); marginEnd = dp(2) })
         }
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
@@ -2268,6 +2274,8 @@ class MainActivity : Activity() {
                 bkSliderB.f = 0f
                 bkSliderM.f = 0f
                 bkEdge = 0.0
+                bkSliderL.f = 0.5f
+                bkLevel = 0.5f
                 bkClearEdits()
                 bkMsgV.visibility = View.GONE
                 bkApplyEditUi()
@@ -2337,10 +2345,13 @@ class MainActivity : Activity() {
         val on = bkStage == 4
         bkTopBox.visibility = if (on) View.INVISIBLE else View.VISIBLE
         bkEdBar.visibility = if (on) View.VISIBLE else View.GONE
-        bkBox.visibility = if (on && bkEraserMode == 0) View.VISIBLE else View.GONE
+        bkBox.visibility = if (on && (bkEraserMode == 0 || bkEraserMode == 3)) View.VISIBLE else View.GONE
+        listOf(bkSliderM, bkSliderB, bkSliderT).forEach { it.visibility = if (bkEraserMode == 0) View.VISIBLE else View.GONE }
+        bkSliderL.visibility = if (bkEraserMode == 3) View.VISIBLE else View.GONE
         fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie maschera
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
+        bkLevelLook()
         look(bkTintBtn, bkTint, 0xE6C62828.toInt())
         bkTopArea.minimumHeight = if (on) dp(60) else 0              // spazio sufficiente per la riga di pulsanti
         bkSizeBtn.text = if (bkBrushBig) "GRANDE" else "PICCOLA"
@@ -2348,10 +2359,19 @@ class MainActivity : Activity() {
         bkApplyMatrix()
     }
 
+    /** Con il pennello attivo il pulsante LIVELLO mostra il tono scelto: grigio = nitido, rosso pieno = sfocatura piena. */
+    private fun bkLevelLook() {
+        val t = if (bkEraserMode == 3) bkLevel else 0f
+        fun mix(a: Int, b: Int) = (a + (b - a) * t).toInt()
+        (bkLevelBtn.background as GradientDrawable).setColor(
+            if (bkEraserMode == 3) Color.rgb(mix(0x55, 0xC6), mix(0x55, 0x28), mix(0x58, 0x28)) else 0xCC2C2C2E.toInt())
+    }
+
     /** Selettore a due stati: toccare lo stato attivo lo spegne. */
     private fun bkSetEraser(mode: Int) {
         if (bkStage != 4) return
         bkEraserMode = if (bkEraserMode == mode) 0 else mode
+        if (bkEraserMode == 3 && !bkTint) { bkTint = true; bkRequestPreview() }   // col pennello LIVELLO si parte vedendo il rosso
         bkApplyEditUi()
     }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushBig = !bkBrushBig; bkApplyEditUi() }
@@ -2384,7 +2404,12 @@ class MainActivity : Activity() {
     private fun bkStrokeAdd(x: Float, y: Float) {
         val p = bkViewToMask(x, y) ?: return
         var cur = bkCur
-        if (cur == null) { cur = ArrayList(); cur.add(if (bkEraserMode == 2) -bkBrushFrac() else bkBrushFrac()); bkCur = cur }
+        if (cur == null) {
+            cur = ArrayList()
+            if (bkEraserMode == 3) { cur.add(BK_LEVEL_TAG + bkLevel); cur.add(bkBrushFrac()) }
+            else cur.add(if (bkEraserMode == 2) -bkBrushFrac() else bkBrushFrac())
+            bkCur = cur
+        }
         val n = cur.size
         if (n >= 3 && Math.abs(cur[n - 2] - p[0]) < 0.0005f && Math.abs(cur[n - 1] - p[1]) < 0.0005f) return
         cur.add(p[0]); cur.add(p[1])
