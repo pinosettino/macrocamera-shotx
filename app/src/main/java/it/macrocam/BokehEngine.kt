@@ -519,33 +519,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
-    /** Vista di lavoro: foto a fuoco con la coppia di livelli scelta (pair = 0..4, cioè 0–1 .. 4–5). */
-    private fun drawTint(out: Mat, m: List<Mat>, c: Composer, pair: Int, green: Boolean) {
-        scoped {
-            c.warpFocus(out)
-            val base = track(out.clone())
-            fun tinta(src: Mat, col: Scalar, a: Double, bordo: Scalar?) {
-                val big = mat(); Imgproc.resize(src, big, out.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
-                val t = mat(); Imgproc.threshold(big, t, 0.5, 255.0, Imgproc.THRESH_BINARY)
-                val z = mat(); t.convertTo(z, CvType.CV_8U)
-                val solid = track(Mat(out.size(), CvType.CV_8UC3, col))
-                val mix = mat(); Core.addWeighted(base, 1.0 - a, solid, a, 0.0, mix); mix.copyTo(out, z)
-                if (bordo != null) {
-                    val k = track(Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0)))
-                    val g = mat(); Imgproc.morphologyEx(z, g, Imgproc.MORPH_GRADIENT, k)
-                    track(Mat(out.size(), CvType.CV_8UC3, bordo)).copyTo(out, g)
-                }
-            }
-            val chiaro = if (green) Scalar(90.0, 255.0, 90.0) else Scalar(90.0, 90.0, 255.0)   // BGR
-            val scuro = if (green) Scalar(0.0, 110.0, 0.0) else Scalar(0.0, 0.0, 130.0)
-            if (pair == 0) tinta(m[0], chiaro, 0.20, chiaro)
-            else {
-                tinta(m[pair - 1], chiaro, 0.15, null)
-                tinta(m[pair], scuro, 0.30, chiaro)
-            }
-        }
-    }
-
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
         return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.5)
@@ -606,9 +579,36 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
+    /** Per disegnare dal vivo: [foto a fuoco, livello inferiore (null nella coppia 0–1), livello superiore].
+     *  Le maschere sono a bordo netto, nel canale alfa. Nessuna sfocatura viene calcolata qui. */
+    fun layers(tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, pair: Int): Array<Bitmap?>? {
+        val c = comp ?: return null
+        val s = sMap ?: return null
+        val m = makeLevels(s, tau, edgeCursor, strokes)
+        val res = arrayOfNulls<Bitmap>(3)
+        try {
+            scoped {
+                fun bmp(x: Mat): Bitmap {
+                    val b = Bitmap.createBitmap(x.cols(), x.rows(), Bitmap.Config.ARGB_8888); Utils.matToBitmap(x, b); return b
+                }
+                fun maschera(src: Mat): Bitmap {
+                    val t = mat(); Imgproc.threshold(src, t, 0.5, 255.0, Imgproc.THRESH_BINARY)
+                    val u = mat(); t.convertTo(u, CvType.CV_8U)
+                    val q = mat(); Core.merge(listOf(u, u, u, u), q)
+                    return bmp(q)
+                }
+                val f = mat(); c.warpFocus(f)
+                val rgba = mat(); Imgproc.cvtColor(f, rgba, Imgproc.COLOR_BGR2RGBA)
+                res[0] = bmp(rgba)
+                if (pair > 0) res[1] = maschera(m[pair - 1])
+                res[2] = maschera(m[pair])
+            }
+        } finally { m.forEach { it.release() } }
+        return res
+    }
+
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, tint: Boolean = false,
-                pair: Int = 0, green: Boolean = false, showMax: Boolean = false): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, showMax: Boolean = false): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val m = makeLevels(s, tau, edgeCursor, strokes)
@@ -617,11 +617,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
         val rgba = Mat()
         try {
-            if (tint) drawTint(out, m, c, pair, green)
-            else {
-                fr = c.build(m[0], extraFrac(bCursor))
-                c.renderBand(fr, usate, 0, 0, c.W, c.H, out)
-            }
+            fr = c.build(m[0], extraFrac(bCursor))
+            c.renderBand(fr, usate, 0, 0, c.W, c.H, out)
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)

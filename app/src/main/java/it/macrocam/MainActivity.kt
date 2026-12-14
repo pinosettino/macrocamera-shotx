@@ -43,6 +43,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.PorterDuffXfermode
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -91,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 43 · filtro bokeh: velature più leggere"
+private const val BUILD_TAG = "build 44 · filtro bokeh: disegno immediato"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -665,8 +668,12 @@ class MainActivity : Activity() {
     private var bkPair = 0                            // coppia di livelli in lavorazione: 0 = 0–1 ... 4 = 4–5
     private var bkGreen = false
     private var bkPeek = false                        // dito sul pulsante mobile: mostra il risultato
-    private var bkShowMax = false                     // si sta regolando B
     private val bkRedo = ArrayList<FloatArray>()
+    private var bkLive: Array<Bitmap?>? = null        // foto, livello inferiore, livello superiore (per disegnare dal vivo)
+    private var bkShown: Bitmap? = null               // quello che si vede mentre si ritocca
+    private val bkRot = Matrix()
+    private var bkLast: FloatArray? = null
+    private var bkStale = false
     private var bkFocusUri: Uri? = null               // foto a fuoco già messa in salvo uscendo dall'app
     private val bkPairBtns = ArrayList<TextView>()
     private lateinit var bkPeekBtn: TextView
@@ -1006,9 +1013,9 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xE61C1C1E.toInt()) }
         }
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
-        bkSliderB = BokehSlider(this, "B").apply { f = 0.6f; onChange = { v -> bkB = v.toDouble(); bkShowMax = true; bkRequestPreview() } }
-        bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkShowMax = false; bkRequestPreview() } }
-        bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkShowMax = false; bkRequestPreview() } }
+        bkSliderB = BokehSlider(this, "B").apply { f = 0.6f; onChange = { v -> bkB = v.toDouble() } }        // B si vede solo con il pulsante ◉
+        bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRequestPreview() } }
+        bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkRequestPreview() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
@@ -1025,7 +1032,7 @@ class MainActivity : Activity() {
         bkMinusBtn = edBtn("").apply { bkSym(this, "−"); setOnClickListener { bkSetEraser(1) } }
         bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
-        bkTintBtn = edBtn("COLORE").apply { setOnClickListener { bkGreen = !bkGreen; bkShowMax = false; bkApplyEditUi(); bkRequestPreview() } }
+        bkTintBtn = edBtn("COLORE").apply { setOnClickListener { bkGreen = !bkGreen; bkApplyEditUi(); bkRequestPreview() } }
         val fillBtn = edBtn("RIEMPI").apply { setOnClickListener { bkFill() } }
         val undoBtn = edBtn("←").apply {
             textSize = 20f
@@ -1037,7 +1044,7 @@ class MainActivity : Activity() {
         bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkPairBtns.clear()
         for (i in 0..4) bkPairBtns.add(edBtn("$i–${i + 1}").apply {
-            textSize = 13f; setOnClickListener { bkPair = i; bkShowMax = false; bkApplyEditUi(); bkRequestPreview() }
+            textSize = 13f; setOnClickListener { bkPair = i; bkApplyEditUi(); bkRequestPreview() }
         })
         for (riga in listOf<List<TextView>>(bkPairBtns, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, fillBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
@@ -1060,7 +1067,7 @@ class MainActivity : Activity() {
                         v.translationY = (v.translationY + e.rawY - ly).coerceIn(-v.top.toFloat(), (host.height - v.bottom).toFloat())
                         lx = e.rawX; ly = e.rawY
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { bkPeek = false; bkRequestPreview() }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { bkPeek = false; bkShown?.let { bkSetBmp(it) } }
                 }
                 true
             }
@@ -2321,7 +2328,7 @@ class MainActivity : Activity() {
     }
 
     // ---- ritocco a mano della maschera: gomma meno (cancella) e gomma più (aggiunge), con zoom a pizzico ----
-    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 0; bkPeek = false; bkShowMax = false; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
+    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 0; bkPeek = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
 
     private fun bkStrokesSnapshot(): List<FloatArray> {
         val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
@@ -2406,8 +2413,7 @@ class MainActivity : Activity() {
     private fun bkSetEraser(mode: Int) {
         if (bkStage != 4) return
         bkEraserMode = if (bkEraserMode == mode) 0 else mode
-        if (bkShowMax) { bkShowMax = false; bkRequestPreview() }
-        bkApplyEditUi()
+                bkApplyEditUi()
     }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushSize = (bkBrushSize + 1) % 3; bkApplyEditUi() }
     /** Avanti/indietro: sposta un ritocco da una pila all'altra e mostra la coppia a cui appartiene. */
@@ -2416,7 +2422,6 @@ class MainActivity : Activity() {
         val st = from.removeAt(from.size - 1); to.add(st)
         val code = st[0].toInt()
         bkPair = if (code > 100) code - 101 else Math.abs(code) - 1
-        bkShowMax = false
         bkApplyEditUi()
         bkRequestPreview()
     }
@@ -2425,7 +2430,6 @@ class MainActivity : Activity() {
         if (bkStage != 4) return
         if (bkPair == 0) { toast("RIEMPI vale dalla coppia 1–2 in su"); return }
         bkStrokes.add(floatArrayOf((101 + bkPair).toFloat())); bkRedo.clear()
-        bkShowMax = false
         bkRequestPreview()
     }
 
@@ -2452,21 +2456,75 @@ class MainActivity : Activity() {
         var cur = bkCur
         if (cur == null) {
             cur = ArrayList()
-            bkShowMax = false
             cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1)).toFloat()); cur.add(bkBrushFrac())
             bkCur = cur
         }
         val n = cur.size
         if (n >= 3 && Math.abs(cur[n - 2] - p[0]) < 0.0005f && Math.abs(cur[n - 1] - p[1]) < 0.0005f) return
         cur.add(p[0]); cur.add(p[1])
-        bkRequestPreview()
+        bkLiveDraw(p)
     }
 
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         if (c.size >= 4) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
-        bkRequestPreview()
+        bkLast = null
+        if (bkStale) { bkStale = false; bkRequestPreview() }
+    }
+
+    /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
+    private fun bkLiveDraw(p: FloatArray) {
+        val l = bkLive ?: return
+        val up = l[2] ?: return
+        val x = p[0] * up.width; val y = p[1] * up.height
+        val r = Math.max(1f, bkBrushFrac() * Math.max(up.width, up.height))
+        val a = bkLast ?: floatArrayOf(x, y)
+        val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; strokeWidth = 2 * r; strokeCap = Paint.Cap.ROUND }
+        val box = RectF(Math.min(a[0], x), Math.min(a[1], y), Math.max(a[0], x), Math.max(a[1], y)).apply { inset(-r - 2, -r - 2) }
+        val cv = Canvas(up)
+        val add = bkEraserMode == 2
+        if (add) cv.saveLayer(box, null) else pen.xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        cv.drawLine(a[0], a[1], x, y, pen)
+        cv.drawCircle(x, y, r, pen)
+        if (add) {                                    // mai fuori dal livello inferiore
+            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }) }
+            cv.restore()
+        }
+        bkLast = floatArrayOf(x, y)
+        bkCompose(box)
+        bkView.invalidate()
+    }
+
+    /** Foto + velature, solo nel rettangolo cambiato (coordinate del sensore, ruotate da bkRot). */
+    private fun bkCompose(dirty: RectF?) {
+        val l = bkLive ?: return
+        val out = bkShown ?: return
+        val cv = Canvas(out)
+        cv.setMatrix(bkRot)
+        if (dirty != null) cv.clipRect(dirty)
+        fun velo(col: Int) = Paint().apply { colorFilter = PorterDuffColorFilter(col, PorterDuff.Mode.SRC_IN) }
+        fun tono(a: Int, forte: Boolean): Int {
+            val c = if (forte) (if (bkGreen) Color.rgb(0, 110, 0) else Color.rgb(130, 0, 0))
+                    else (if (bkGreen) Color.rgb(90, 255, 90) else Color.rgb(255, 90, 90))
+            return (c and 0x00FFFFFF) or (a shl 24)
+        }
+        l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
+        val lo = l[1]
+        lo?.let { cv.drawBitmap(it, 0f, 0f, velo(tono(38, false))) }
+        l[2]?.let { cv.drawBitmap(it, 0f, 0f, velo(if (lo == null) tono(51, false) else tono(77, true))) }
+    }
+
+    private fun bkShowLayers(l: Array<Bitmap?>, deg: Int) {
+        val foto = l[0] ?: return
+        bkLive = l
+        bkRot.reset(); bkRot.postRotate(deg.toFloat())
+        val box = RectF(0f, 0f, foto.width.toFloat(), foto.height.toFloat()); bkRot.mapRect(box)
+        bkRot.postTranslate(-box.left, -box.top)
+        val out = Bitmap.createBitmap(Math.round(box.width()), Math.round(box.height()), Bitmap.Config.ARGB_8888)
+        bkShown = out
+        bkCompose(null)
+        bkSetBmp(out)
     }
 
     private fun bkFocus(e: MotionEvent): FloatArray {
@@ -2532,22 +2590,32 @@ class MainActivity : Activity() {
         val b = bkB
         val edge = bkEdge
         val st = bkStrokesSnapshot()
-        val tn = !bkPeek && !bkShowMax
+        val peek = bkPeek
         val pair = bkPair
-        val green = bkGreen
-        val max5 = bkShowMax && !bkPeek
         val ori = bkFocusOri
         bkExec.execute {
-            val bmp = try { job.preview(tau, b, edge, st, tn, pair, green, max5) } catch (t: Throwable) {
-                // niente più errori muti: se l'anteprima fallisce lo si vede (e finisce nel log)
+            var bmp: Bitmap? = null
+            var l: Array<Bitmap?>? = null
+            try {
+                // finché nessun livello sopra l'1 è stato toccato, l'anteprima mostra tutto lo sfondo al massimo (B)
+                if (peek) bmp = job.preview(tau, b, edge, st, st.none { Math.abs(it[0]) >= 2f })?.let { rotateBmp(it, ori) }
+                else l = job.layers(tau, edge, st, pair)
+            } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "errore anteprima", t)
                 ui.post { toast("Anteprima: ${t.javaClass.simpleName} ${t.message ?: ""}") }
-                null
             }
-            val rot = if (bmp != null) rotateBmp(bmp, ori) else null
             ui.post {
                 bkPrevBusy = false
-                if (gen == bkGen && bkStage == 4 && rot != null) bkSetBmp(rot)
+                if (gen == bkGen && bkStage == 4) {
+                    val img = bmp
+                    val strati = l
+                    if (img != null && bkPeek) bkSetBmp(img)
+                    if (strati != null) {
+                        if (bkCur != null) bkStale = true                   // si sta disegnando: si aggiorna a tratto finito
+                        else if (bkStrokesSnapshot() != st) bkPrevAgain = true
+                        else bkShowLayers(strati, ori)
+                    }
+                }
                 if (bkPrevAgain) { bkPrevAgain = false; bkRequestPreview() }
             }
         }
