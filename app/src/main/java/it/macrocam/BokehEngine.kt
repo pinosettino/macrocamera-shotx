@@ -538,10 +538,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             }
             val chiaro = if (green) Scalar(90.0, 255.0, 90.0) else Scalar(90.0, 90.0, 255.0)   // BGR
             val scuro = if (green) Scalar(0.0, 110.0, 0.0) else Scalar(0.0, 0.0, 130.0)
-            if (pair == 0) tinta(m[0], chiaro, 0.35, chiaro)
+            if (pair == 0) tinta(m[0], chiaro, 0.20, chiaro)
             else {
-                tinta(m[pair - 1], chiaro, 0.30, null)
-                tinta(m[pair], scuro, 0.50, chiaro)
+                tinta(m[pair - 1], chiaro, 0.15, null)
+                tinta(m[pair], scuro, 0.30, chiaro)
             }
         }
     }

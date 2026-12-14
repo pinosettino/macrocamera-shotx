@@ -91,7 +91,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 41 · filtro bokeh: cinque livelli di sfocatura"
+private const val BUILD_TAG = "build 43 · filtro bokeh: velature più leggere"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -667,6 +667,7 @@ class MainActivity : Activity() {
     private var bkPeek = false                        // dito sul pulsante mobile: mostra il risultato
     private var bkShowMax = false                     // si sta regolando B
     private val bkRedo = ArrayList<FloatArray>()
+    private var bkFocusUri: Uri? = null               // foto a fuoco già messa in salvo uscendo dall'app
     private val bkPairBtns = ArrayList<TextView>()
     private lateinit var bkPeekBtn: TextView
     private val bkStrokes = ArrayList<FloatArray>()   // tratti conclusi: [raggio, u0, v0, u1, v1, ...]
@@ -976,7 +977,7 @@ class MainActivity : Activity() {
         ex.f = 0.5f
         ex.snap = 0.045f
         sl.onChange = { f -> onFocus(f) }
-        sl.onTap = { onShutter() }
+        sl.onTap = { if (bkStage == 0) onShutter() }        // durante il ritocco un tocco sul cursore non salva
         sl.onDot = { toggleBig() }
         ex.onChange = { f -> onExp(f) }
         ex.onTap = { toggleExLock() }
@@ -1842,6 +1843,7 @@ class MainActivity : Activity() {
     // Scatto e salvataggio
     // =====================================================================
     private fun shoot() {
+        if (bkStage != 0) return        // con il bokeh aperto nessun nuovo scatto (nemmeno a rumore)
         if (busy && System.currentTimeMillis() - busySince > 6000) busy = false
         if (busy || session == null || cam == null) {
             vShot = "ignorato (già in corso: $busy, sessione: ${session != null}, camera: ${cam != null})"
@@ -2145,9 +2147,18 @@ class MainActivity : Activity() {
     private fun onShutter() {
         when (bkStage) {
             0 -> shoot()
-            4 -> bkSave()
+            4 -> bkAskSave()
             else -> {}
         }
+    }
+
+    private fun bkAskSave() {
+        if (bkDlg?.isShowing == true) return
+        bkDlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setMessage("Salvare la foto e chiudere il ritocco?")
+            .setPositiveButton("Salva") { _, _ -> bkSave() }
+            .setNegativeButton("Continua", null)
+            .show()
     }
 
     /** Icona in basso a destra: attiva/disattiva il filtro, oppure (ESC) chiede di uscire dalla regolazione. */
@@ -2552,6 +2563,7 @@ class MainActivity : Activity() {
         val b = bkB
         val edge = bkEdge
         val st = bkStrokesSnapshot()
+        val kept = bkFocusUri
         bkStage = 5
         bkApplyEditUi()
         bkMsg("Salvataggio…")
@@ -2560,7 +2572,7 @@ class MainActivity : Activity() {
             val out = job.renderFinal(tau, b, edge, st)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val uriF = try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
+            val uriF = kept ?: try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
             val uriB = if (out != null) try { saveJpeg(out, "MACRO_${stamp}_bokeh.jpg") } catch (e: Exception) { null } else null
             val th = makeThumb(if (uriB != null && out != null) out else f, ori)
             job.release()
@@ -2589,6 +2601,7 @@ class MainActivity : Activity() {
         bkForceD = 0f
         bkFocusBytes = null
         bkBgBytes = null
+        bkFocusUri = null
         runOnUiThread {
             val j = bkJob
             bkJob = null
@@ -2612,10 +2625,11 @@ class MainActivity : Activity() {
     private fun bkExitSaveFocus() {
         val f = bkFocusBytes
         val ori = bkFocusOri
+        val kept = bkFocusUri != null
         bkReset()
         endFlash()
         restoreZoom()
-        if (f != null) Thread { finishSave(f, ori) }.start() else busy = false
+        if (f != null && !kept) Thread { finishSave(f, ori) }.start() else busy = false
     }
 
     private fun bkAskExit() {
@@ -2633,6 +2647,11 @@ class MainActivity : Activity() {
         if (bkStage == 0) return
         bkDlg?.dismiss()
         if (bkStage == 5) return                      // il salvataggio finisce da solo
+        if (bkStage == 3 || bkStage == 4) {           // il lavoro resta aperto; la foto a fuoco va comunque in salvo
+            val f = bkFocusBytes
+            if (f != null && bkFocusUri == null) bkFocusUri = try { saveJpeg(f) } catch (e: Exception) { null }
+            return
+        }
         if (bkFocusBytes != null) bkExitSaveFocus() else { bkReset(); busy = false }
     }
 
