@@ -383,12 +383,12 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         }
     }
 
-    fun build(m1: Mat, bFrac: Double): Frame {
+    fun build(m1: Mat, bFrac: Double, fraz: DoubleArray): Frame {
         val fr = Frame(Mat())
         scoped {
             val wbg = mat(); sampleBand(m1, ws, hs, 0, 0, ws, hs, wbg)          // sorgente della sfocatura: solo lo sfondo
             for (lv in 0..4) {
-                val sg = max(0.6, FRAZIONI[lv] * bFrac * LOW)
+                val sg = max(0.6, fraz[lv] * bFrac * LOW)
                 val d = mat(); blur(wbg, d, sg); val den = mat(); Core.max(d, Scalar(1e-3), den)
                 for (c in 0..2) {
                     val fw = mat(); Core.multiply(fsLow[c], wbg, fw, 1.0, CvType.CV_32F)
@@ -519,6 +519,23 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
+    /** Modo 1: scala fissa. Modo 2 (spread): la stessa curva distesa sui soli n livelli usati, così l'ultimo vale B. */
+    private fun frazioni(m: List<Mat>, spread: Boolean): DoubleArray {
+        if (!spread) return FRAZIONI
+        var n = 1
+        for (k in 1..4) {
+            val t = Mat(); Imgproc.threshold(m[k], t, 0.5, 1.0, Imgproc.THRESH_BINARY)
+            if (Core.countNonZero(t) > 0) n = k + 1
+            t.release()
+        }
+        val curva = doubleArrayOf(0.0) + FRAZIONI
+        return DoubleArray(5) { i ->
+            val x = minOf(5.0, (i + 1) * 5.0 / n)
+            val j = minOf(4, x.toInt())
+            curva[j] + (curva[j + 1] - curva[j]) * (x - j)
+        }
+    }
+
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
         return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.5)
@@ -608,17 +625,16 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, showMax: Boolean = false): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val m = makeLevels(s, tau, edgeCursor, strokes)
-        val usate = if (showMax) List(5) { m[0] } else m      // mentre si regola B: tutto lo sfondo al livello 5
         var fr: Frame? = null
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
         val rgba = Mat()
         try {
-            fr = c.build(m[0], extraFrac(bCursor))
-            c.renderBand(fr, usate, 0, 0, c.W, c.H, out)
+            fr = c.build(m[0], extraFrac(bCursor), frazioni(m, spread))
+            c.renderBand(fr, m, 0, 0, c.W, c.H, out)
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)
@@ -629,7 +645,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
-    fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null): ByteArray? {
+    fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null,
+                    spread: Boolean = false): ByteArray? {
         val s = sMap ?: return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
@@ -641,7 +658,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val wF = doubleArrayOf(wPrev[0], wPrev[1], wPrev[2] * rx, wPrev[3], wPrev[4], wPrev[5] * ry)
             c = Composer(f, g, wF, sbFrac)
             val lv = makeLevels(s, tau, edgeCursor, strokes); m = lv
-            fr = c.build(lv[0], extraFrac(bCursor))
+            fr = c.build(lv[0], extraFrac(bCursor), frazioni(lv, spread))
             out = Mat(c.H, c.W, CvType.CV_8UC3)
             val bandH = max(16, 1_500_000 / c.W)
             var y = 0
