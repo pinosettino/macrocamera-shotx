@@ -55,7 +55,8 @@ private const val RING_SENS = 30.0       // soglia di Hough: più bassa = più c
 private const val RING_GROWTH = 2.0      // raggio del disco / sigma della sfocatura del livello
 private const val RING_EXP = 1.5         // luminosità ∝ k^-1.5 (k = R / r), come nello script
 private const val RING_SHARPEN = 0.6
-private const val RING_GAIN = 1.0
+private const val RING_GAIN = 2.0         // moltiplicatore globale della luce dei dischi
+private const val RING_HIGHLIGHT = 3.0   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
 private const val RING_MAX = 120         // numero massimo di cerchi usati
 private const val RING_OVER = 0.0        // quota del disco che passa anche sopra il soggetto: 0 = tagliato dalla sagoma, 1 = sempre sovrapposto
 
@@ -474,7 +475,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 Imgproc.circle(ring, Point(cx - sx0, cy - sy0), (1.95 * r).roundToInt(), Scalar(255.0), max(1, (0.3 * r).roundToInt()))
                 val mean = MatOfDouble(); val std = MatOfDouble(); Core.meanStdDev(crop, mean, std, ring)
                 val mu = mean.toArray(); val sd = std.toArray(); mean.release(); std.release()
-                val sub = Scalar(mu[0] + 0.5 * sd[0], mu[1] + 0.5 * sd[1], mu[2] + 0.5 * sd[2])
+                val sub = Scalar(mu[0] + 0.25 * sd[0], mu[1] + 0.25 * sd[1], mu[2] + 0.25 * sd[2])
                 if (k < 1.0) Imgproc.GaussianBlur(crop, crop, Size(0.0, 0.0), 0.5 / k)      // antialias nel rimpicciolire
                 val half = 1.5 * R + 2
                 val rx0 = max(x0, floor(cx - half).toInt()); val ry0 = max(y0, floor(cy - half).toInt())
@@ -491,6 +492,18 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                     val d = mat(); Core.subtract(warped, soft, d); Core.addWeighted(warped, 1.0, d, RING_SHARPEN, 0.0, warped)
                 }
                 val light = mat(); Core.subtract(warped, sub, light); Core.max(light, Scalar(0.0, 0.0, 0.0), light)
+                if (RING_HIGHLIGHT > 1.0) {
+                    // i nuclei vicini al fondo scala sono stati tagliati dal sensore: la luce vera era più alta
+                    val sp = ArrayList<Mat>(); Core.split(light, sp); sp.forEach { track(it) }
+                    val pk = mat(); Core.max(sp[0], sp[1], pk); Core.max(pk, sp[2], pk)
+                    val t = mat(); pk.convertTo(t, CvType.CV_32F, 1.0 / 0.45, -0.5 / 0.45); clip(t, 0.0, 1.0)
+                    val t2 = mat(); Core.multiply(t, t, t2)
+                    val u = mat(); t.convertTo(u, CvType.CV_32F, -2.0, 3.0)
+                    val sm = mat(); Core.multiply(t2, u, sm)
+                    val f = mat(); sm.convertTo(f, CvType.CV_32F, RING_HIGHLIGHT - 1.0, 1.0)
+                    val f3 = mat(); Core.merge(listOf(f, f, f), f3)
+                    Core.multiply(light, f3, light)
+                }
                 // maschera radiale: piena fino a 1,15R, sfuma a 1,5R
                 val mk0 = track(Mat.zeros(rh, rw, CvType.CV_32F))
                 Imgproc.circle(mk0, Point(cx - rx0, cy - ry0), (1.325 * R).roundToInt(), Scalar(1.0), -1)
