@@ -386,14 +386,17 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     fun build(m1: Mat, bFrac: Double, fraz: DoubleArray): Frame {
         val fr = Frame(Mat())
         scoped {
-            val wbg = mat(); sampleBand(m1, ws, hs, 0, 0, ws, hs, wbg)          // sorgente della sfocatura: solo lo sfondo
+            val wbg0 = mat(); sampleBand(m1, ws, hs, 0, 0, ws, hs, wbg0)
+            // sorgente della sfocatura: solo lo sfondo, senza la fascia di bordo (dove il colore del soggetto sbava)
+            val wbg = mat(); Imgproc.erode(wbg0, wbg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
             for (lv in 0..4) {
-                val sg = max(0.6, fraz[lv] * bFrac * LOW)
-                val d = mat(); blur(wbg, d, sg); val den = mat(); Core.max(d, Scalar(1e-3), den)
+                val sg = max(1.8, fraz[lv] * bFrac * LOW)      // almeno 1,8 px: deve riempire la fascia esclusa
+                val d = mat(); blur(wbg, d, sg); val den = mat(); Core.add(d, Scalar(0.02), den)
                 for (c in 0..2) {
                     val fw = mat(); Core.multiply(fsLow[c], wbg, fw, 1.0, CvType.CV_32F)
                     val fb = mat(); blur(fw, fb, sg)
-                    val out = Mat(); Core.divide(fb, den, out); fr.mid.add(out)
+                    val fs = mat(); Core.addWeighted(fb, 1.0, fsLow[c], 0.02, 0.0, fs)   // 2% della foto: niente buchi scuri dove mancano sorgenti
+                    val out = Mat(); Core.divide(fs, den, out); fr.mid.add(out)
                 }
             }
         }
