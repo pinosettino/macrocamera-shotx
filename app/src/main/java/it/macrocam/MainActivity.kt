@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 46 · filtro bokeh: bordo escluso dalla sfocatura"
+private const val BUILD_TAG = "build 48 · filtro bokeh: anelli con RING_OVER"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -670,6 +670,8 @@ class MainActivity : Activity() {
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private var bkContour = false
+    private var bkRings = false                       // anelli dei punti luce (visibili in anteprima e nel salvataggio)
+    private lateinit var bkRingBtn: TextView
     private lateinit var bkContourBtn: TextView
     private val bkModeBtns = ArrayList<TextView>()
     private val bkRedo = ArrayList<FloatArray>()
@@ -1084,7 +1086,11 @@ class MainActivity : Activity() {
         }
         bkModeBtns.clear()
         for (n in 1..2) bkModeBtns.add(edBtn("$n").apply { textSize = 18f; setOnClickListener { bkTogglePreview(n) } })
-        for (b in listOf(maniglia) + bkModeBtns) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(52), dp(52)).apply { bottomMargin = dp(4) })
+        bkRingBtn = edBtn("◎").apply {
+            textSize = 20f
+            setOnClickListener { bkRings = !bkRings; bkPeekLook(); if (bkOpen != 0) bkRequestPreview() }
+        }
+        for (b in listOf(maniglia) + bkModeBtns + bkRingBtn) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(52), dp(52)).apply { bottomMargin = dp(4) })
         stage.addView(bkPeekBtn, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.END).apply { topMargin = dp(12); rightMargin = dp(12) })
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
@@ -2432,6 +2438,7 @@ class MainActivity : Activity() {
             b.text = if (bkOpen == n) "$n ◉" else "$n"
             (b.background as GradientDrawable).setColor(if (bkMode == n) 0xE6EF6C00.toInt() else 0xCC2C2C2E.toInt())
         }
+        (bkRingBtn.background as GradientDrawable).setColor(if (bkRings) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
         bkSliderT.alpha = if (bkStrokes.isEmpty()) 1f else 0.35f
     }
 
@@ -2649,13 +2656,14 @@ class MainActivity : Activity() {
         val edge = bkEdge
         val st = bkStrokesSnapshot()
         val peek = bkOpen
+        val rings = bkRings
         val pair = bkPair
         val ori = bkFocusOri
         bkExec.execute {
             var bmp: Bitmap? = null
             var l: Array<Bitmap?>? = null
             try {
-                if (peek != 0) bmp = job.preview(tau, b, edge, st, peek == 2)?.let { rotateBmp(it, ori) }
+                if (peek != 0) bmp = job.preview(tau, b, edge, st, peek == 2, rings)?.let { rotateBmp(it, ori) }
                 else l = job.layers(tau, edge, st, pair)
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "errore anteprima", t)
@@ -2690,12 +2698,13 @@ class MainActivity : Activity() {
         val st = bkStrokesSnapshot()
         val kept = bkFocusUri
         val spread = bkMode == 2
+        val rings = bkRings
         bkStage = 5
         bkApplyEditUi()
         bkMsg("Salvataggio…")
         bkRefreshIcons()
         bkExec.execute {
-            val out = job.renderFinal(tau, b, edge, st, spread)
+            val out = job.renderFinal(tau, b, edge, st, spread, rings)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val uriF = kept ?: try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }

@@ -8,6 +8,7 @@ import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
+import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
 import org.opencv.core.Rect
 import org.opencv.core.Point
@@ -19,6 +20,8 @@ import org.opencv.imgproc.Imgproc
 import org.opencv.video.Video
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -47,6 +50,15 @@ import kotlin.math.sqrt
  */
 
 private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfocatura e alpha
+// Anelli (bokeh dei punti luce), portati da bokeh_blur.py. Il disco viene dalla seconda foto, ridotto o ingrandito fino a R = RING_GROWTH * sigma.
+private const val RING_SENS = 30.0       // soglia di Hough: più bassa = più cerchi
+private const val RING_GROWTH = 2.0      // raggio del disco / sigma della sfocatura del livello
+private const val RING_EXP = 1.5         // luminosità ∝ k^-1.5 (k = R / r), come nello script
+private const val RING_SHARPEN = 0.6
+private const val RING_GAIN = 1.0
+private const val RING_MAX = 120         // numero massimo di cerchi usati
+private const val RING_OVER = 0.0        // quota del disco che passa anche sopra il soggetto: 0 = tagliato dalla sagoma, 1 = sempre sovrapposto
+
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
 private const val EDGE_MAX = 14.0       // M=1 -> sfocatura del bordo della maschera: sigma 1 + 14 px a risoluzione LAVORO (~1.4% del lato lungo)
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
@@ -339,10 +351,35 @@ private fun estimateSb(fw: Mat, bg: Mat, aw: Mat): Double {
 // ---------------------------------------------------------------------------------------------
 // Composizione (composizione.py + sfocatura extra B), a bande
 // ---------------------------------------------------------------------------------------------
+/** sRGB <-> luce lineare, sul posto, per Mat a 3 canali CV_32F con valori 0..1. */
+private fun srgbToLinear(x: Mat) = convertSrgb(x, true)
+private fun linearToSrgb(x: Mat) = convertSrgb(x, false)
+private fun convertSrgb(x: Mat, toLinear: Boolean) {
+    scoped {
+        val ch = ArrayList<Mat>(); Core.split(x, ch); ch.forEach { track(it) }
+        for (c in ch) {
+            clip(c, 0.0, 1.0)
+            val lo = mat(); val hi = mat(); val msk = mat()
+            if (toLinear) {
+                c.convertTo(lo, CvType.CV_32F, 1.0 / 12.92, 0.0)
+                c.convertTo(hi, CvType.CV_32F, 1.0 / 1.055, 0.055 / 1.055); Core.pow(hi, 2.4, hi)
+                Core.compare(c, Scalar(0.04045), msk, Core.CMP_LE)
+            } else {
+                c.convertTo(lo, CvType.CV_32F, 12.92, 0.0)
+                Core.pow(c, 1.0 / 2.4, hi); hi.convertTo(hi, CvType.CV_32F, 1.055, -0.055)
+                Core.compare(c, Scalar(0.0031308), msk, Core.CMP_LE)
+            }
+            lo.copyTo(hi, msk); hi.copyTo(c)
+        }
+        Core.merge(ch, x)
+    }
+}
+
 private class Frame(val aS: Mat) {
     val ringS = Mat()
     val bS = ArrayList<Mat>()          // sfondo sintetico a bassa risoluzione (canali B,G,R)
     val fondoBlur = ArrayList<Mat>()   // sfondo completo con sfocatura extra (solo se B > 0)
+    val sig = DoubleArray(6)           // sigma (px a piena risoluzione) dei livelli 0..5
     val mid = ArrayList<Mat>()         // livelli intermedi 1/4, 1/2, 3/4 (B,G,R per ciascuno), solo se c'è il pennello LIVELLO
     fun release() {
         aS.release(); ringS.release()
@@ -383,19 +420,137 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         }
     }
 
-    fun build(m1: Mat, bFrac: Double, fraz: DoubleArray): Frame {
+    /** Cerchi (cx, cy, r) in px della seconda foto, rilevati una sola volta con la trasformata di Hough. */
+    private val circles: List<DoubleArray> by lazy {
+        val res = ArrayList<DoubleArray>()
+        scoped {
+            val sc = minOf(1.0, 1500.0 / max(W, H))
+            val small = mat(); if (sc < 1.0) Imgproc.resize(bg, small, Size(0.0, 0.0), sc, sc, Imgproc.INTER_AREA) else bg.copyTo(small)
+            val gray = mat(); Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
+            val g2 = mat(); Imgproc.GaussianBlur(gray, g2, Size(5.0, 5.0), 1.5)
+            val sh = small.rows()
+            val cc = mat()
+            Imgproc.HoughCircles(g2, cc, Imgproc.HOUGH_GRADIENT, 1.0, max(5.0, sh * 0.02), 100.0, RING_SENS,
+                max(3, (sh * 0.01).toInt()), (sh * 0.12).toInt())
+            for (i in 0 until minOf(cc.cols(), RING_MAX)) { val v = cc.get(0, i); res.add(doubleArrayOf(v[0] / sc, v[1] / sc, v[2] / sc)) }
+        }
+        res
+    }
+
+    /** Sigma della sfocatura (px a piena risoluzione) nel punto, dalle maschere annidate. 0 = nitido. */
+    private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double): Double {
+        val u = (cx / W * m[0].cols()).toInt().coerceIn(0, m[0].cols() - 1)
+        val v = (cy / H * m[0].rows()).toInt().coerceIn(0, m[0].rows() - 1)
+        val mv = DoubleArray(5) { m[it].get(v, u)[0] }
+        var sgm = 0.0
+        for (n in 1..5) sgm += (if (n < 5) mv[n - 1] - mv[n] else mv[4]).coerceIn(0.0, 1.0) * fr.sig[n]
+        return sgm
+    }
+
+    /** Somma in luce lineare i dischi della seconda foto, alla dimensione data dal livello, sulle sole bande che li toccano. */
+    private fun aggiungiAnelli(accs: List<Mat>, fr: Frame, m: List<Mat>, occl: Mat, x0: Int, y0: Int, bw: Int, bh: Int) {
+        val lista = ArrayList<DoubleArray>()
+        for (cc in circles) {
+            val sg = sigmaAt(fr, m, cc[0], cc[1])
+            if (sg < 0.5 || cc[2] > 520) continue
+            val R = RING_GROWTH * sg; val e = 1.5 * R + 2
+            if (cc[0] + e < x0 || cc[0] - e > x0 + bw || cc[1] + e < y0 || cc[1] - e > y0 + bh) continue
+            lista.add(doubleArrayOf(cc[0], cc[1], cc[2], R))
+        }
+        if (lista.isEmpty()) return
+        scoped {
+            val bgr = mat(); Core.merge(accs, bgr); bgr.convertTo(bgr, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            srgbToLinear(bgr)
+            for (c in lista) {
+                val cx = c[0]; val cy = c[1]; val r = c[2]; val R = c[3]; val k = R / r
+                val hh = ceil(1.5 * r).toInt() + 3
+                val sx0 = max(0, cx.toInt() - hh); val sy0 = max(0, cy.toInt() - hh)
+                val sx1 = minOf(W, cx.toInt() + hh + 1); val sy1 = minOf(H, cy.toInt() + hh + 1)
+                if (sx1 - sx0 < 4 || sy1 - sy0 < 4) continue
+                val crop = mat(); track(bg.submat(sy0, sy1, sx0, sx1)).convertTo(crop, CvType.CV_32FC3, 1.0 / 255.0)
+                srgbToLinear(crop)
+                // sfondo da sottrarre: media + mezza deviazione standard sull'anello attorno alla luce
+                val ring = track(Mat.zeros(crop.rows(), crop.cols(), CvType.CV_8U))
+                Imgproc.circle(ring, Point(cx - sx0, cy - sy0), (1.95 * r).roundToInt(), Scalar(255.0), max(1, (0.3 * r).roundToInt()))
+                val mean = MatOfDouble(); val std = MatOfDouble(); Core.meanStdDev(crop, mean, std, ring)
+                val mu = mean.toArray(); val sd = std.toArray(); mean.release(); std.release()
+                val sub = Scalar(mu[0] + 0.5 * sd[0], mu[1] + 0.5 * sd[1], mu[2] + 0.5 * sd[2])
+                if (k < 1.0) Imgproc.GaussianBlur(crop, crop, Size(0.0, 0.0), 0.5 / k)      // antialias nel rimpicciolire
+                val half = 1.5 * R + 2
+                val rx0 = max(x0, floor(cx - half).toInt()); val ry0 = max(y0, floor(cy - half).toInt())
+                val rx1 = minOf(x0 + bw, ceil(cx + half).toInt()); val ry1 = minOf(y0 + bh, ceil(cy + half).toInt())
+                val rw = rx1 - rx0; val rh = ry1 - ry0
+                if (rw < 2 || rh < 2) continue
+                val tm = track(Mat(2, 3, CvType.CV_64F))
+                tm.put(0, 0, k, 0.0, k * (sx0 - cx) + cx - rx0, 0.0, k, k * (sy0 - cy) + cy - ry0)
+                val warped = mat()
+                Imgproc.warpAffine(crop, warped, tm, Size(rw.toDouble(), rh.toDouble()),
+                    if (k >= 1.0) Imgproc.INTER_CUBIC else Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
+                if (RING_SHARPEN > 0) {
+                    val soft = mat(); Imgproc.GaussianBlur(warped, soft, Size(0.0, 0.0), max(1.0, 0.6 * k))
+                    val d = mat(); Core.subtract(warped, soft, d); Core.addWeighted(warped, 1.0, d, RING_SHARPEN, 0.0, warped)
+                }
+                val light = mat(); Core.subtract(warped, sub, light); Core.max(light, Scalar(0.0, 0.0, 0.0), light)
+                // maschera radiale: piena fino a 1,15R, sfuma a 1,5R
+                val mk0 = track(Mat.zeros(rh, rw, CvType.CV_32F))
+                Imgproc.circle(mk0, Point(cx - rx0, cy - ry0), (1.325 * R).roundToInt(), Scalar(1.0), -1)
+                val mk1 = mat(); Imgproc.GaussianBlur(mk0, mk1, Size(0.0, 0.0), max(1.0, 0.1 * R))
+                val occ = track(occl.submat(ry0 - y0, ry1 - y0, rx0 - x0, rx1 - x0))      // il soggetto copre le luci
+                val occ2 = mat(); occ.convertTo(occ2, CvType.CV_32F, 1.0 - RING_OVER, RING_OVER)
+                val wmk = mat(); Core.multiply(mk1, occ2, wmk)
+                wmk.convertTo(wmk, CvType.CV_32F, minOf(6.0, Math.pow(k, -RING_EXP)) * RING_GAIN, 0.0)
+                val w3 = mat(); Core.merge(listOf(wmk, wmk, wmk), w3)
+                Core.multiply(light, w3, light)
+                val dst = track(bgr.submat(ry0 - y0, ry1 - y0, rx0 - x0, rx1 - x0))
+                Core.add(dst, light, dst)
+            }
+            linearToSrgb(bgr); bgr.convertTo(bgr, CvType.CV_32F, 255.0, 0.0)
+            val sp = ArrayList<Mat>(); Core.split(bgr, sp); sp.forEach { track(it) }
+            for (c in 0..2) sp[c].copyTo(accs[c])
+        }
+    }
+
+    fun build(m1: Mat, bFrac: Double, fraz: DoubleArray, anelli: Boolean = false): Frame {
         val fr = Frame(Mat())
         scoped {
             val wbg0 = mat(); sampleBand(m1, ws, hs, 0, 0, ws, hs, wbg0)
             // sorgente della sfocatura: solo lo sfondo, senza la fascia di bordo (dove il colore del soggetto sbava)
             val wbg = mat(); Imgproc.erode(wbg0, wbg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
+            // con gli anelli la sfocatura parte da una foto senza le luci originali (sostituite dallo sfondo attorno)
+            val src: List<Mat> = if (anelli && circles.isNotEmpty()) {
+                val cl = fsLow.map { val x = mat(); it.copyTo(x); x }
+                val ls = ws.toDouble() / W
+                for (cc in circles) {
+                    val cx = cc[0] * ls; val cy = cc[1] * ls; val r = cc[2] * ls
+                    val mg = (r * 2.2 + 4).toInt()
+                    val rx0 = max(0, cx.toInt() - mg); val ry0 = max(0, cy.toInt() - mg)
+                    val rx1 = minOf(ws, cx.toInt() + mg + 1); val ry1 = minOf(hs, cy.toInt() + mg + 1)
+                    if (rx1 - rx0 < 4 || ry1 - ry0 < 4) continue
+                    val rect = Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)
+                    val ring = track(Mat.zeros(rect.height, rect.width, CvType.CV_8U))
+                    Imgproc.circle(ring, Point(cx - rx0, cy - ry0), (1.95 * r).roundToInt(), Scalar(255.0), max(1, (0.3 * r).roundToInt()))
+                    val disc = track(Mat.zeros(rect.height, rect.width, CvType.CV_32F))
+                    Imgproc.circle(disc, Point(cx - rx0, cy - ry0), (1.35 * r).roundToInt(), Scalar(1.0), -1)
+                    val dsoft = mat(); blur(disc, dsoft, max(1.0, 0.15 * r))
+                    val inv = mat(); dsoft.convertTo(inv, CvType.CV_32F, -1.0, 1.0)
+                    for (c in 0..2) {
+                        val roi = track(cl[c].submat(rect))
+                        val bv = Core.mean(roi, ring).`val`[0]
+                        val a = mat(); Core.multiply(roi, inv, a)
+                        val b = mat(); dsoft.convertTo(b, CvType.CV_32F, bv, 0.0)
+                        Core.add(a, b, roi)
+                    }
+                }
+                cl
+            } else fsLow
             for (lv in 0..4) {
-                val sg = max(1.8, fraz[lv] * bFrac * LOW)      // almeno 1,8 px: deve riempire la fascia esclusa
+                val sg = max(1.8, fraz[lv] * bFrac * LOW)
+                fr.sig[lv + 1] = sg * W / ws.toDouble()      // almeno 1,8 px: deve riempire la fascia esclusa
                 val d = mat(); blur(wbg, d, sg); val den = mat(); Core.add(d, Scalar(0.02), den)
                 for (c in 0..2) {
-                    val fw = mat(); Core.multiply(fsLow[c], wbg, fw, 1.0, CvType.CV_32F)
+                    val fw = mat(); Core.multiply(src[c], wbg, fw, 1.0, CvType.CV_32F)
                     val fb = mat(); blur(fw, fb, sg)
-                    val fs = mat(); Core.addWeighted(fb, 1.0, fsLow[c], 0.02, 0.0, fs)   // 2% della foto: niente buchi scuri dove mancano sorgenti
+                    val fs = mat(); Core.addWeighted(fb, 1.0, src[c], 0.02, 0.0, fs)   // 2% della foto: niente buchi scuri dove mancano sorgenti
                     val out = Mat(); Core.divide(fs, den, out); fr.mid.add(out)
                 }
             }
@@ -406,7 +561,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     /** La foto a fuoco allineata al fondo, alla stessa dimensione dell'anteprima (serve solo alla tinta rossa). */
     fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
 
-    fun renderBand(fr: Frame, m: List<Mat>, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat) {
+    fun renderBand(fr: Frame, m: List<Mat>, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false) {
         scoped {
             val fb = mat(); warpBand(fuoco, wm, 1.0, x0, y0, bandW, bandH, fb, Imgproc.INTER_LANCZOS4)
             val fch = ArrayList<Mat>(); Core.split(fb, fch); fch.forEach { track(it) }
@@ -421,7 +576,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 }
                 clip(d, 0.0, 1.0); d
             }
-            val outCh = ArrayList<Mat>()
+            val accs = ArrayList<Mat>()
             for (c in 0..2) {
                 val f32 = mat(); fch[c].convertTo(f32, CvType.CV_32F)
                 val acc = mat(); Core.multiply(f32, w[0], acc)
@@ -429,8 +584,11 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                     val b = mat(); sampleBand(fr.mid[(n - 1) * 3 + c], W, H, x0, y0, bandW, bandH, b)
                     val t = mat(); Core.multiply(b, w[n], t); Core.add(acc, t, acc)
                 }
-                val o8 = track(Mat()); acc.convertTo(o8, CvType.CV_8U); outCh.add(o8)
+                accs.add(acc)
             }
+            if (anelli && circles.isNotEmpty()) aggiungiAnelli(accs, fr, m, mk[0], x0, y0, bandW, bandH)
+            val outCh = ArrayList<Mat>()
+            for (a in accs) { val o8 = track(Mat()); a.convertTo(o8, CvType.CV_8U); outCh.add(o8) }
             val merged = mat(); Core.merge(outCh, merged)
             val roi = track(out.submat(y0, y0 + bandH, x0, x0 + bandW)); merged.copyTo(roi)
         }
@@ -628,7 +786,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false, rings: Boolean = false): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val m = makeLevels(s, tau, edgeCursor, strokes)
@@ -636,8 +794,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
         val rgba = Mat()
         try {
-            fr = c.build(m[0], extraFrac(bCursor), frazioni(m, spread))
-            c.renderBand(fr, m, 0, 0, c.W, c.H, out)
+            fr = c.build(m[0], extraFrac(bCursor), frazioni(m, spread), rings)
+            c.renderBand(fr, m, 0, 0, c.W, c.H, out, rings)
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)
@@ -649,7 +807,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
     fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null,
-                    spread: Boolean = false): ByteArray? {
+                    spread: Boolean = false, rings: Boolean = false): ByteArray? {
         val s = sMap ?: return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
@@ -661,13 +819,13 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val wF = doubleArrayOf(wPrev[0], wPrev[1], wPrev[2] * rx, wPrev[3], wPrev[4], wPrev[5] * ry)
             c = Composer(f, g, wF, sbFrac)
             val lv = makeLevels(s, tau, edgeCursor, strokes); m = lv
-            fr = c.build(lv[0], extraFrac(bCursor), frazioni(lv, spread))
+            fr = c.build(lv[0], extraFrac(bCursor), frazioni(lv, spread), rings)
             out = Mat(c.H, c.W, CvType.CV_8UC3)
             val bandH = max(16, 1_500_000 / c.W)
             var y = 0
             while (y < c.H) {
                 val bh = minOf(bandH, c.H - y)
-                c.renderBand(fr, lv, 0, y, c.W, bh, out)
+                c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
                 y += bh
             }
             val enc = MatOfByte()
