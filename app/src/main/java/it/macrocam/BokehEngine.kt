@@ -616,6 +616,48 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 // ---------------------------------------------------------------------------------------------
 // Interfaccia per l'Activity
 // ---------------------------------------------------------------------------------------------
+/**
+ * Maschera di partenza con GrabCut: la nitidezza misurata (T) dà i semi, i colori e i contorni decidono il resto,
+ * comprese le zone lisce senza texture (unghia, pelle, muri). Ritorna alpha 0..1 (1 = soggetto a fuoco) o null.
+ */
+private fun grabAlpha(img: Mat, s: Mat, tau: Double): Mat? {
+    val out = Mat()
+    var ok = false
+    scoped {
+        val a = track(alphaWork(s, tau, 1.0))
+        val rows = s.rows(); val cols = s.cols()
+        val k = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0)))
+        val fgB = mat(); Core.compare(a, Scalar(0.9), fgB, Core.CMP_GT)
+        val fgE = mat(); Imgproc.erode(fgB, fgE, k)                              // soggetto sicuro: molto nitido
+        val misurato = mat(); Core.compare(s, Scalar(98.0), misurato, Core.CMP_LT)
+        val bgA = mat(); Core.compare(a, Scalar(0.05), bgA, Core.CMP_LT)
+        val bgB = mat(); Core.bitwise_and(bgA, misurato, bgB)
+        val bgE = mat(); Imgproc.erode(bgB, bgE, k)                              // sfondo sicuro: sfocato e con texture
+        if (Core.countNonZero(fgE) >= 200 && Core.countNonZero(bgE) >= 200) {
+            val m0 = track(Mat(rows, cols, CvType.CV_8U, Scalar(2.0)))           // 2 = probabile sfondo
+            val a5 = mat(); Core.compare(a, Scalar(0.5), a5, Core.CMP_GT)
+            m0.setTo(Scalar(3.0), a5)                                            // 3 = probabile soggetto
+            m0.setTo(Scalar(0.0), bgE); m0.setTo(Scalar(1.0), fgE)               // 0 sfondo, 1 soggetto
+            val ds = minOf(1.0, 400.0 / max(rows, cols))
+            val imgS = mat(); Imgproc.resize(img, imgS, Size(0.0, 0.0), ds, ds, Imgproc.INTER_AREA)
+            val mS = mat(); Imgproc.resize(m0, mS, imgS.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
+            Imgproc.grabCut(imgS, mS, Rect(), track(Mat()), track(Mat()), 4, Imgproc.GC_INIT_WITH_MASK)
+            val f1 = mat(); Core.compare(mS, Scalar(1.0), f1, Core.CMP_EQ)
+            val f3 = mat(); Core.compare(mS, Scalar(3.0), f3, Core.CMP_EQ)
+            val fg8 = mat(); Core.bitwise_or(f1, f3, fg8)
+            val fgf = mat(); fg8.convertTo(fgf, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val up = mat(); Imgproc.resize(fgf, up, Size(cols.toDouble(), rows.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
+            val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            guided(g01, up, 4, 1e-3, out)                                        // riporta il bordo sul contorno vero
+            clip(out, 0.0, 1.0)
+            ok = true
+        }
+    }
+    if (!ok) { out.release(); return null }
+    return out
+}
+
 class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) {
     var failReason = ""
         private set
@@ -623,6 +665,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var pb: Mat? = null
     private var wPrev = DoubleArray(6)
     private var sMap: Mat? = null
+    private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
+    private var gcAlpha: Mat? = null                      // ultima maschera GrabCut
+    private var gcTau = Double.NaN                        // T (quantizzato) a cui si riferisce
     private var sbFrac = 0.006
     private var comp: Composer? = null
 
@@ -631,10 +676,23 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     /** Cursore M (0..1) -> sigma di sfumatura del bordo. Quadratico: più fine vicino a 0, dove 0 = comportamento originale. */
     private fun edgeSigma(v: Double): Double = 1.0 + EDGE_MAX * v * v
 
+    /** Maschera di partenza: GrabCut (calcolato solo quando T cambia, poi in cache); se non riesce, la sola nitidezza. */
+    private fun alphaGrab(s: Mat, tau: Double, edge: Double): Mat {
+        val tq = Math.round(tau * 20.0) / 20.0
+        val img = imgWork
+        if (img != null && gcTau != tq) {
+            val g = try { grabAlpha(img, s, tq) } catch (t: Throwable) { android.util.Log.e("Bokeh", "grabCut", t); null }
+            gcAlpha?.release(); gcAlpha = g; gcTau = tq
+        }
+        val base = gcAlpha ?: return alphaWork(s, tau, edge)
+        val out = Mat(); blur(base, out, edge); clip(out, 0.0, 1.0)
+        return out
+    }
+
     /** Le 5 maschere annidate: la 1 è lo sfondo stimato (T, M), le altre nascono vuote; poi si rigiocano i ritocchi. */
     private fun makeLevels(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?): List<Mat> {
         val edge = edgeSigma(edgeCursor)
-        val aw = alphaWork(s, tau, edge)
+        val aw = alphaGrab(s, tau, edge)
         val m1 = Mat(); aw.convertTo(m1, CvType.CV_32F, -1.0, 1.0); aw.release(); clip(m1, 0.0, 1.0)
         val m = listOf(m1) + List(4) { Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F) }
         val sg = max(2.0, edge)
@@ -756,6 +814,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             warpBand(f, w, 1.0, 0, 0, b.cols(), b.rows(), fw, Imgproc.INTER_LANCZOS4)
             val s = computeSMap(fw)
             sMap = s
+            imgWork = Mat().also { Imgproc.resize(fw, it, Size(s.cols().toDouble(), s.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA) }
             val aw1 = alphaWork(s, 1.0)                         // stima dello sfondo con T=1.0 come nel codice originale
             sbFrac = estimateSb(fw, b, aw1)
             aw1.release(); fw.release()
@@ -858,6 +917,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         pf?.release(); pf = null
         pb?.release(); pb = null
         sMap?.release(); sMap = null
+        imgWork?.release(); imgWork = null
+        gcAlpha?.release(); gcAlpha = null
     }
 
     /** Inserisce nel JPEG nuovo il segmento APP1/Exif di quello originale (orientamento, modello, data...). */
