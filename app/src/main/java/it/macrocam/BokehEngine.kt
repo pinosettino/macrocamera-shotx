@@ -57,6 +57,7 @@ private const val RING_EXP = 1.5         // luminosità ∝ k^-1.5 (k = R / r), 
 private const val RING_SHARPEN = 0.6
 private const val RING_GAIN = 2.0         // moltiplicatore globale della luce dei dischi
 private const val RING_HIGHLIGHT = 3.0   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
+private const val SNAP_TOL = 28.0        // pennello intelligente: distanza di colore (Lab, scala 8 bit) oltre la quale un pixel è "altro"
 private const val RING_MAX = 120         // numero massimo di cerchi usati
 private const val RING_OVER = 0.0        // quota del disco che passa anche sopra il soggetto: 0 = tagliato dalla sagoma, 1 = sempre sovrapposto
 
@@ -698,19 +699,96 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val sg = max(2.0, edge)
         for (st in strokes.orEmpty()) {
             val code = st[0].toInt()
+            if (code == 200) {                                  // INVERTI: scambia dentro e fuori nella maschera del livello 1
+                m[0].convertTo(m[0], CvType.CV_32F, -1.0, 1.0)
+                for (j in 1..4) Core.min(m[j], m[0], m[j])      // i livelli superiori restano dentro il primo
+                continue
+            }
             if (code > 100) {                                   // RIEMPI: indice = livello - 1
                 val i = code - 101
                 if (i in 1..4) m[i - 1].copyTo(m[i])
                 continue
             }
-            val k = abs(code) - 1
+            val ac = abs(code); val smart = ac in 21..25            // 21..25 = pennello intelligente
+            val k = (if (smart) ac - 20 else ac) - 1
             if (k !in 0..4 || st.size < 4) continue
+            val im = imgWork
+            fun pennello(d: Mat, v: Double) { if (smart && im != null) stampSmart(d, im, st, 2, st[1], sg, v) else stamp(d, st, 2, st[1], sg, v) }
             if (code > 0) {
-                stamp(m[k], st, 2, st[1], sg, 1.0)
+                pennello(m[k], 1.0)
                 if (k > 0) Core.min(m[k], m[k - 1], m[k])       // mai oltre il livello inferiore
-            } else for (j in k..4) stamp(m[j], st, 2, st[1], sg, 0.0)
+            } else for (j in k..4) pennello(m[j], 0.0)
         }
         return m
+    }
+
+    /**
+     * Pennello intelligente: dentro il disco del pennello prende solo i pixel simili al colore sotto il dito
+     * (distanza Lab) e collegati al punto toccato, così il tratto si ferma sui contorni netti.
+     */
+    private fun stampSmart(dst: Mat, img: Mat, st: FloatArray, first: Int, radFrac: Float, sg: Double, value: Double) {
+        val wpx = dst.cols(); val hpx = dst.rows()
+        if (img.cols() != wpx || img.rows() != hpx) { stamp(dst, st, first, radFrac, sg, value); return }
+        val rad = max(2.0, radFrac.toDouble() * max(wpx, hpx))
+        val pts = ArrayList<DoubleArray>()
+        var i = first
+        while (i + 1 < st.size) { pts.add(doubleArrayOf(st[i] * wpx.toDouble(), st[i + 1] * hpx.toDouble())); i += 2 }
+        if (pts.isEmpty()) return
+        val bx0 = pts.minOf { it[0] }; val bx1 = pts.maxOf { it[0] }; val by0 = pts.minOf { it[1] }; val by1 = pts.maxOf { it[1] }
+        val rx0 = max(0, (bx0 - rad).toInt() - 3); val ry0 = max(0, (by0 - rad).toInt() - 3)
+        val rx1 = minOf(wpx, (bx1 + rad).toInt() + 4); val ry1 = minOf(hpx, (by1 + rad).toInt() + 4)
+        if (rx1 - rx0 < 4 || ry1 - ry0 < 4) return
+        val rect = Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)
+        scoped {
+            val lab8 = mat(); Imgproc.cvtColor(track(img.submat(rect)), lab8, Imgproc.COLOR_BGR2Lab)
+            val lab = mat(); lab8.convertTo(lab, CvType.CV_32FC3)
+            val region = track(Mat.zeros(rect.height, rect.width, CvType.CV_8U))
+            var ref: DoubleArray? = null
+            fun campiona(px: Double, py: Double) {
+                val cx = px - rx0; val cy = py - ry0
+                val wx0 = max(0, floor(cx - rad).toInt()); val wy0 = max(0, floor(cy - rad).toInt())
+                val wx1 = minOf(rect.width, ceil(cx + rad).toInt() + 1); val wy1 = minOf(rect.height, ceil(cy + rad).toInt() + 1)
+                if (wx1 - wx0 < 2 || wy1 - wy0 < 2) return
+                val win = Rect(wx0, wy0, wx1 - wx0, wy1 - wy0)
+                // colore sotto il dito: media 5x5 al centro, poi media mobile lungo il tratto
+                val c0x = max(0, cx.toInt() - 2); val c0y = max(0, cy.toInt() - 2)
+                val mc = Core.mean(track(lab.submat(Rect(c0x, c0y, minOf(5, rect.width - c0x), minOf(5, rect.height - c0y))))).`val`
+                val r0 = ref
+                val nr = if (r0 == null) doubleArrayOf(mc[0], mc[1], mc[2])
+                         else doubleArrayOf(0.7 * r0[0] + 0.3 * mc[0], 0.7 * r0[1] + 0.3 * mc[1], 0.7 * r0[2] + 0.3 * mc[2])
+                ref = nr
+                val diff = mat(); Core.absdiff(track(lab.submat(win)), Scalar(nr[0], nr[1], nr[2]), diff)
+                val sq = mat(); Core.multiply(diff, diff, sq)
+                val ch = ArrayList<Mat>(); Core.split(sq, ch); ch.forEach { track(it) }
+                val d2 = mat(); Core.add(ch[0], ch[1], d2); Core.add(d2, ch[2], d2)
+                val ok = mat(); Core.compare(d2, Scalar(SNAP_TOL * SNAP_TOL), ok, Core.CMP_LE)
+                val disc = track(Mat.zeros(win.height, win.width, CvType.CV_8U))
+                Imgproc.circle(disc, Point(cx - wx0, cy - wy0), rad.roundToInt(), Scalar(255.0), -1)
+                val sel = mat(); Core.bitwise_and(ok, disc, sel)
+                val lbl = mat(); Imgproc.connectedComponents(sel, lbl, 8, CvType.CV_32S)
+                val lab0 = lbl.get((cy - wy0).toInt().coerceIn(0, win.height - 1), (cx - wx0).toInt().coerceIn(0, win.width - 1))[0]
+                if (lab0 > 0) {                                  // solo la parte connessa al punto sotto il dito
+                    val keep = mat(); Core.compare(lbl, Scalar(lab0), keep, Core.CMP_EQ)
+                    val rw = track(region.submat(win)); Core.bitwise_or(rw, keep, rw)
+                }
+            }
+            val passo = max(1.0, rad * 0.5)
+            var pa: DoubleArray? = null
+            for (p in pts) {
+                val q = pa
+                if (q != null) {
+                    val n = max(1, ceil(Math.hypot(p[0] - q[0], p[1] - q[1]) / passo).toInt())
+                    for (j in 1..n) campiona(q[0] + (p[0] - q[0]) * j / n, q[1] + (p[1] - q[1]) * j / n)
+                } else campiona(p[0], p[1])
+                pa = p
+            }
+            val rf = mat(); region.convertTo(rf, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val sm = mat(); blur(rf, sm, minOf(sg, 1.5))
+            val sub = track(dst.submat(rect))
+            val inv = mat(); sm.convertTo(inv, CvType.CV_32F, -1.0, 1.0)
+            Core.multiply(sub, inv, sub)
+            if (value > 0.0) { val v = mat(); sm.convertTo(v, CvType.CV_32F, value, 0.0); Core.add(sub, v, sub) }
+        }
     }
 
     /** Dipinge un tratto su dst portandolo verso 'value'. I punti partono da st[first]; sg sfuma il bordo. */
