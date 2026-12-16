@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 50 · filtro bokeh: maschera con GrabCut"
+private const val BUILD_TAG = "build 52 · filtro bokeh: INVERTI"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -670,6 +670,8 @@ class MainActivity : Activity() {
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private var bkContour = false
+    private var bkSmart = false                       // pennello intelligente: si ferma sui contorni netti
+    private lateinit var bkSmartBtn: TextView
     private var bkRings = false                       // anelli dei punti luce (visibili in anteprima e nel salvataggio)
     private lateinit var bkRingBtn: TextView
     private lateinit var bkContourBtn: TextView
@@ -1026,7 +1028,7 @@ class MainActivity : Activity() {
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
         bkSliderT.setOnTouchListener { _, e ->                  // con ritocchi a mano T resta fermo
-            val fermo = bkStrokes.isNotEmpty() || bkCur != null
+            val fermo = bkStrokes.any { it[0].toInt() != 200 } || bkCur != null     // INV non blocca T
             if (fermo && e.actionMasked == MotionEvent.ACTION_DOWN) toast("T bloccato: torna indietro con ← per cambiarlo")
             fermo
         }
@@ -1044,6 +1046,7 @@ class MainActivity : Activity() {
         bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
         bkTintBtn = edBtn("COLORE").apply { setOnClickListener { bkGreen = !bkGreen; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
+        bkSmartBtn = edBtn("SMART").apply { setOnClickListener { bkSmart = !bkSmart; bkApplyEditUi() } }
         bkContourBtn = edBtn("CONTORNO").apply {
             setOnClickListener { bkContour = !bkContour; bkClosePreview(); bkCompose(null); bkView.invalidate(); bkApplyEditUi() }
         }
@@ -1060,11 +1063,11 @@ class MainActivity : Activity() {
         for (i in 0..4) bkPairBtns.add(edBtn("$i–${i + 1}").apply {
             textSize = 13f; setOnClickListener { bkPair = i; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
         })
-        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, fillBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, fillBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
-                row.addView(b, LinearLayout.LayoutParams(0, dp(46), if (b === bkContourBtn) 1.8f else 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(4) })
+                row.addView(b, LinearLayout.LayoutParams(0, dp(46), if (b === bkContourBtn) 1.6f else if (b === bkSmartBtn) 1.3f else 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(4) })
             }
             bkEdBar.addView(row, LinearLayout.LayoutParams(MP, WC))
         }
@@ -1090,7 +1093,8 @@ class MainActivity : Activity() {
             textSize = 20f
             setOnClickListener { bkRings = !bkRings; bkPeekLook(); if (bkOpen != 0) bkRequestPreview() }
         }
-        for (b in listOf(maniglia) + bkModeBtns + bkRingBtn) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(52), dp(52)).apply { bottomMargin = dp(4) })
+        val invBtn = edBtn("INV").apply { textSize = 13f; setOnClickListener { bkInvert() } }
+        for (b in listOf(maniglia) + bkModeBtns + bkRingBtn + invBtn) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(52), dp(52)).apply { bottomMargin = dp(4) })
         stage.addView(bkPeekBtn, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.END).apply { topMargin = dp(12); rightMargin = dp(12) })
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
@@ -2415,6 +2419,7 @@ class MainActivity : Activity() {
         look(bkTintBtn, true, if (bkGreen) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
+        look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
         bkPeekLook()
         bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
         bkSizeLook()
@@ -2439,7 +2444,7 @@ class MainActivity : Activity() {
             (b.background as GradientDrawable).setColor(if (bkMode == n) 0xE6EF6C00.toInt() else 0xCC2C2C2E.toInt())
         }
         (bkRingBtn.background as GradientDrawable).setColor(if (bkRings) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
-        bkSliderT.alpha = if (bkStrokes.isEmpty()) 1f else 0.35f
+        bkSliderT.alpha = if (bkStrokes.none { it[0].toInt() != 200 }) 1f else 0.35f
     }
 
     private fun bkTogglePreview(n: Int) {
@@ -2470,8 +2475,18 @@ class MainActivity : Activity() {
         bkClosePreview()
         val st = from.removeAt(from.size - 1); to.add(st)
         val code = st[0].toInt()
-        bkPair = if (code > 100) code - 101 else Math.abs(code) - 1
+        bkPair = if (code == 200) 0 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
         bkApplyEditUi()
+        bkRequestPreview()
+    }
+
+    /** Scambia dentro e fuori della maschera del livello 1 (resta nella cronologia: ← la annulla). */
+    private fun bkInvert() {
+        if (bkStage != 4) return
+        if (bkPair != 0) { toast("INV vale nella coppia 0–1"); return }
+        bkClosePreview()
+        bkStrokes.add(floatArrayOf(200f)); bkRedo.clear()
+        bkPeekLook()
         bkRequestPreview()
     }
 
@@ -2507,7 +2522,7 @@ class MainActivity : Activity() {
         var cur = bkCur
         if (cur == null) {
             cur = ArrayList()
-            cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1)).toFloat()); cur.add(bkBrushFrac())
+            cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1 + (if (bkSmart) 20 else 0))).toFloat()); cur.add(bkBrushFrac())
             bkCur = cur
         }
         val n = cur.size
@@ -2518,11 +2533,12 @@ class MainActivity : Activity() {
 
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
+        val smart = Math.abs(c[0]) > 20f
         if (c.size >= 4) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
         bkLast = null
         bkPeekLook()
-        if (bkStale) { bkStale = false; bkRequestPreview() }
+        if (bkStale || smart) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
     }
 
     /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
