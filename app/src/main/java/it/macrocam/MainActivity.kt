@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 52 · filtro bokeh: INVERTI"
+private const val BUILD_TAG = "build 53 · filtro bokeh: SMART con riferimento stabile"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */

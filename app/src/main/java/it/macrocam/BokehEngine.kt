@@ -754,8 +754,12 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 val c0x = max(0, cx.toInt() - 2); val c0y = max(0, cy.toInt() - 2)
                 val mc = Core.mean(track(lab.submat(Rect(c0x, c0y, minOf(5, rect.width - c0x), minOf(5, rect.height - c0y))))).`val`
                 val r0 = ref
-                val nr = if (r0 == null) doubleArrayOf(mc[0], mc[1], mc[2])
-                         else doubleArrayOf(0.7 * r0[0] + 0.3 * mc[0], 0.7 * r0[1] + 0.3 * mc[1], 0.7 * r0[2] + 0.3 * mc[2])
+                // Il riferimento nasce dal primo punto e si adatta solo a variazioni lente (ombre, sfumature):
+                // se il dito passa su un'altra zona, il riferimento non la "impara" e quella zona non viene dipinta.
+                val nr = if (r0 == null) doubleArrayOf(mc[0], mc[1], mc[2]) else {
+                    val d = Math.sqrt((mc[0] - r0[0]) * (mc[0] - r0[0]) + (mc[1] - r0[1]) * (mc[1] - r0[1]) + (mc[2] - r0[2]) * (mc[2] - r0[2]))
+                    if (d <= SNAP_TOL * 0.5) doubleArrayOf(0.9 * r0[0] + 0.1 * mc[0], 0.9 * r0[1] + 0.1 * mc[1], 0.9 * r0[2] + 0.1 * mc[2]) else r0
+                }
                 ref = nr
                 val diff = mat(); Core.absdiff(track(lab.submat(win)), Scalar(nr[0], nr[1], nr[2]), diff)
                 val sq = mat(); Core.multiply(diff, diff, sq)
