@@ -575,11 +575,32 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     /** La foto a fuoco allineata al fondo, alla stessa dimensione dell'anteprima (serve solo alla tinta rossa). */
     fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
 
-    fun renderBand(fr: Frame, m: List<Mat>, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false) {
+    fun renderBand(fr: Frame, m: List<Mat>, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false, rifina: Boolean = false) {
         scoped {
             val fb = mat(); warpBand(fuoco, wm, 1.0, x0, y0, bandW, bandH, fb, Imgproc.INTER_LANCZOS4)
             val fch = ArrayList<Mat>(); Core.split(fb, fch); fch.forEach { track(it) }
-            val mk = m.map { val x = mat(); sampleBand(it, W, H, x0, y0, bandW, bandH, x); x }
+            val mk: List<Mat> = if (rifina) {
+                // Rifinitura (solo nel salvataggio): il bordo delle maschere viene agganciato ai contorni della foto a piena
+                // risoluzione con un filtro guidato, ma può spostarsi al più di ~2 px di lavoro rispetto al disegnato.
+                val r = max(3, (0.004 * max(W, H)).toInt()); val pad = r + 2
+                val py0 = max(0, y0 - pad); val py1 = minOf(H, y0 + bandH + pad); val ph = py1 - py0
+                val gb = mat(); warpBand(fuoco, wm, 1.0, x0, py0, bandW, ph, gb, Imgproc.INTER_LINEAR)
+                val gr = mat(); Imgproc.cvtColor(gb, gr, Imgproc.COLOR_BGR2GRAY)
+                val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
+                val lim = max(2, (2.0 * max(W, H) / LAVORO).roundToInt())
+                val kb = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2.0 * lim + 1, 2.0 * lim + 1)))
+                val off = y0 - py0
+                m.map {
+                    val x = mat(); sampleBand(it, W, H, x0, py0, bandW, ph, x)
+                    val g = mat()
+                    if (Core.minMaxLoc(x).maxVal > 0.001) {
+                        guided(g01, x, r, 1e-3, g)
+                        val lo = mat(); Imgproc.erode(x, lo, kb); val hi = mat(); Imgproc.dilate(x, hi, kb)
+                        Core.max(g, lo, g); Core.min(g, hi, g); clip(g, 0.0, 1.0)
+                    } else x.copyTo(g)
+                    track(g.submat(off, off + bandH, 0, bandW).clone())
+                }
+            } else m.map { val x = mat(); sampleBand(it, W, H, x0, y0, bandW, bandH, x); x }
             // peso di ogni livello: i livelli sono annidati, quindi le differenze sono >= 0 e la somma fa 1
             val w = Array(6) { n ->
                 val d = mat()
@@ -961,7 +982,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
     fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null,
-                    spread: Boolean = false, rings: Boolean = false): ByteArray? {
+                    spread: Boolean = false, rings: Boolean = false, refine: Boolean = false): ByteArray? {
         val s = sMap ?: return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
@@ -979,7 +1000,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             var y = 0
             while (y < c.H) {
                 val bh = minOf(bandH, c.H - y)
-                c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
+                c.renderBand(fr, lv, 0, y, c.W, bh, out, rings, refine)
                 y += bh
             }
             val enc = MatOfByte()

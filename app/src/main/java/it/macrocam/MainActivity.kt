@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 53 · filtro bokeh: SMART con riferimento stabile"
+private const val BUILD_TAG = "build 55 · filtro bokeh: SAVE non esce dal ritocco"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -672,6 +672,9 @@ class MainActivity : Activity() {
     private var bkContour = false
     private var bkSmart = false                       // pennello intelligente: si ferma sui contorni netti
     private lateinit var bkSmartBtn: TextView
+    private var bkSavedSig: Int? = null              // stato dei ritocchi all'ultimo salvataggio (null = mai salvato)
+    private var bkRefine = false                      // rifinitura dei bordi a piena risoluzione, solo nel file salvato
+    private lateinit var bkRefineBtn: TextView
     private var bkRings = false                       // anelli dei punti luce (visibili in anteprima e nel salvataggio)
     private lateinit var bkRingBtn: TextView
     private lateinit var bkContourBtn: TextView
@@ -1094,7 +1097,11 @@ class MainActivity : Activity() {
             setOnClickListener { bkRings = !bkRings; bkPeekLook(); if (bkOpen != 0) bkRequestPreview() }
         }
         val invBtn = edBtn("INV").apply { textSize = 13f; setOnClickListener { bkInvert() } }
-        for (b in listOf(maniglia) + bkModeBtns + bkRingBtn + invBtn) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(52), dp(52)).apply { bottomMargin = dp(4) })
+        bkRefineBtn = edBtn("RIF").apply {
+            textSize = 13f
+            setOnClickListener { bkRefine = !bkRefine; bkPeekLook(); toast(if (bkRefine) "Rifinitura bordi al salvataggio: attiva" else "Rifinitura bordi al salvataggio: spenta") }
+        }
+        for (b in listOf(maniglia) + bkModeBtns + bkRingBtn + invBtn + bkRefineBtn) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         stage.addView(bkPeekBtn, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.END).apply { topMargin = dp(12); rightMargin = dp(12) })
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
@@ -2182,14 +2189,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun bkAskSave() {
+    private fun bkAskSave(exit: Boolean = false) {
         if (bkDlg?.isShowing == true) return
         val d = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setNegativeButton("Continua", null)
         if (bkMode == 0) d.setMessage("Salvare 1 (scala fissa) o 2 (spalmata)?")
-            .setPositiveButton("1") { _, _ -> bkMode = 1; bkSave() }
-            .setNeutralButton("2") { _, _ -> bkMode = 2; bkSave() }
-        else d.setMessage("Salvare la foto con la sfocatura $bkMode?").setPositiveButton("Salva") { _, _ -> bkSave() }
+            .setPositiveButton("1") { _, _ -> bkMode = 1; bkSave(exit) }
+            .setNeutralButton("2") { _, _ -> bkMode = 2; bkSave(exit) }
+        else d.setMessage("Salvare la foto con la sfocatura $bkMode? Resti nel ritocco.".let { if (exit) "Salvare la foto con la sfocatura $bkMode e uscire?" else it })
+            .setPositiveButton("Salva") { _, _ -> bkSave(exit) }
         bkDlg = d.show()
     }
 
@@ -2444,6 +2452,7 @@ class MainActivity : Activity() {
             (b.background as GradientDrawable).setColor(if (bkMode == n) 0xE6EF6C00.toInt() else 0xCC2C2C2E.toInt())
         }
         (bkRingBtn.background as GradientDrawable).setColor(if (bkRings) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
+        (bkRefineBtn.background as GradientDrawable).setColor(if (bkRefine) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
         bkSliderT.alpha = if (bkStrokes.none { it[0].toInt() != 200 }) 1f else 0.35f
     }
 
@@ -2703,7 +2712,10 @@ class MainActivity : Activity() {
     }
 
     // ---- salvataggio e uscita ----
-    private fun bkSave() {
+    /** "Impronta" dello stato di lavoro: serve a sapere se ci sono modifiche non ancora salvate. */
+    private fun bkSig(): Int = listOf(bkStrokes.size, bkStrokes.sumOf { it.contentHashCode() }, bkTau, bkB, bkEdge, bkMode, bkRings, bkRefine).hashCode()
+
+    private fun bkSave(exitAfter: Boolean = false) {
         if (bkStage != 4) return
         val job = bkJob ?: return
         val f = bkFocusBytes ?: return
@@ -2715,32 +2727,39 @@ class MainActivity : Activity() {
         val kept = bkFocusUri
         val spread = bkMode == 2
         val rings = bkRings
+        val refine = bkRefine
+        val sig = bkSig()
         bkStage = 5
         bkApplyEditUi()
         bkMsg("Salvataggio…")
         bkRefreshIcons()
         bkExec.execute {
-            val out = job.renderFinal(tau, b, edge, st, spread, rings)
+            val out = job.renderFinal(tau, b, edge, st, spread, rings, refine)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val uriF = kept ?: try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
             val uriB = if (out != null) try { saveJpeg(out, "MACRO_${stamp}_bokeh.jpg") } catch (e: Exception) { null } else null
             val th = makeThumb(if (uriB != null && out != null) out else f, ori)
-            job.release()
             runOnUiThread {
-                bkJob = null
+                if (uriF != null) bkFocusUri = uriF
                 val last = uriB ?: uriF
                 if (last != null) {
                     lastUri = last
                     if (th != null) thumbV.setImageBitmap(th)
-                    promptTxt.text = if (uriB != null) "Foto salvata (originale + bokeh)" else "Bokeh non riuscito: salvata la foto a fuoco"
+                    promptTxt.text = if (uriB == null) "Bokeh non riuscito: salvata la foto a fuoco" else if (kept == null) "Foto salvata (originale + bokeh)" else "Variante bokeh salvata"
                     promptV.visibility = View.VISIBLE
                     ui.removeCallbacks(hidePrompt)
                     ui.postDelayed(hidePrompt, 7000)
                 } else toast("Salvataggio non riuscito")
                 if (out == null) toast("Bokeh non riuscito: $reason")
-                bkReset()
-                busy = false
+                if (exitAfter && last != null) { bkReset(); busy = false }
+                else {                                   // si resta nel ritocco: si può modificare e salvare ancora
+                    if (last != null) bkSavedSig = sig
+                    bkStage = 4
+                    bkMsgV.visibility = View.GONE
+                    bkApplyEditUi()
+                    bkRefreshIcons()
+                }
             }
         }
     }
@@ -2753,6 +2772,7 @@ class MainActivity : Activity() {
         bkFocusBytes = null
         bkBgBytes = null
         bkFocusUri = null
+        bkSavedSig = null
         runOnUiThread {
             val j = bkJob
             bkJob = null
@@ -2786,11 +2806,17 @@ class MainActivity : Activity() {
     private fun bkAskExit() {
         if (bkStage != 3 && bkStage != 4) return
         if (bkDlg?.isShowing == true) return
-        bkDlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setMessage("Sicuro di voler uscire senza salvare? Verrà salvata solo la foto scattata a fuoco.")
-            .setPositiveButton("Esci") { _, _ -> if (bkStage == 3 || bkStage == 4) bkExitSaveFocus() }
-            .setNegativeButton("Resta", null)
-            .show()
+        val d = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        val dirty = bkSavedSig == null || bkSavedSig != bkSig()
+        if (bkStage == 4 && dirty) {
+            d.setMessage("Uscire dal ritocco? Ci sono modifiche non salvate.")
+                .setPositiveButton("Salva ed esci") { _, _ -> ui.post { if (bkMode == 0) bkAskSave(true) else bkSave(true) } }
+                .setNeutralButton("Esci") { _, _ -> if (bkStage == 3 || bkStage == 4) bkExitSaveFocus() }
+        } else {
+            d.setMessage(if (bkStage == 4) "Uscire dal ritocco?" else "Sicuro di voler uscire senza salvare? Verrà salvata solo la foto scattata a fuoco.")
+                .setPositiveButton("Esci") { _, _ -> if (bkStage == 3 || bkStage == 4) bkExitSaveFocus() }
+        }
+        bkDlg = d.setNegativeButton("Resta", null).show()
     }
 
     /** Se l'app va in secondo piano durante la procedura non si perde la foto a fuoco. */
