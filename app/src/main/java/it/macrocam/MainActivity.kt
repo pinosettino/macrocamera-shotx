@@ -654,11 +654,6 @@ class MainActivity : Activity() {
     @Volatile private var bkBgBytes: ByteArray? = null
     private var bkFocusOri = 0
     private var bkJob: BokehJob? = null
-    // sequenza di fuoco del bokeh autonomo: dopo il primo scatto l'app scatta da sola a passo costante in diottrie
-    private var bkStack: FocusStack? = null
-    @Volatile private var bkPlan = FloatArray(0)      // diottrie da scattare, dal vicino al lontano (la prima è la distanza minima)
-    @Volatile private var bkPlanI = 0
-    @Volatile private var bkD0 = 0f                   // fuoco (diottrie) del primo scatto
     private var bkTau = 2.0
     private var bkB = 0.0
     private var bkEdge = 0.0
@@ -2032,7 +2027,7 @@ class MainActivity : Activity() {
         if (!wasTorch) cancelPrecapture()
     }
 
-    private fun fire(second: Boolean = false, quality: Int = 100) {
+    private fun fire(second: Boolean = false) {
         try {
             val c = cam ?: throw IllegalStateException("camera chiusa")
             val s = session ?: throw IllegalStateException("sessione chiusa")
@@ -2043,7 +2038,7 @@ class MainActivity : Activity() {
             if (second) bkApplyLocks(b)
             // flash/torcia: fill() imposta già gli stessi parametri dell'anteprima (ALWAYS_FLASH oppure TORCH), così lo scatto
             // non cambia nulla rispetto alla misura appena fatta.
-            b.set(CaptureRequest.JPEG_QUALITY, quality.toByte())
+            b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             if (!second) lastJpegOri = (sensorOri + devOri) % 360
             b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
             val first = bkStage == 1 && !second
@@ -2091,8 +2086,8 @@ class MainActivity : Activity() {
         buf.get(bytes)
         img.close()
         when (bkStage) {
-            1 -> { bkFocusBytes = bytes; bkFocusOri = lastJpegOri; bkStage = 2; bkStartSweep(bytes) }
-            2 -> bkSweepImage(bytes)
+            1 -> { bkFocusBytes = bytes; bkFocusOri = lastJpegOri; bkStage = 2; bkStartSecond() }
+            2 -> { bkBgBytes = bytes; bkPrepare() }
             else -> finishSave(bytes, lastJpegOri)
         }
     }
@@ -2206,7 +2201,7 @@ class MainActivity : Activity() {
                 bokehOn = !bokehOn
                 prefs.edit().putBoolean("bokeh", bokehOn).apply()
                 bkRefreshIcons()
-                toast(if (bokehOn) "Bokeh automatico attivo: una serie di scatti a distanze diverse (qualche secondo, tieni fermo)" else "Bokeh disattivato")
+                toast(if (bokehOn) "Bokeh attivo: due scatti, il secondo alla distanza minima" else "Bokeh disattivato")
             }
         }
     }
@@ -2245,7 +2240,6 @@ class MainActivity : Activity() {
         bkHaveRes = false
         bkFocusBytes = null
         bkBgBytes = null
-        bkStack?.release(); bkStack = FocusStack(); bkPlan = FloatArray(0); bkPlanI = 0; bkD0 = focusD
         bkTau = 2.0
         bkB = 0.0
         bkEdge = 0.0
@@ -2281,51 +2275,21 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Primo scatto fatto: si mette in salvo il frame nella sequenza e parte lo sweep automatico delle distanze di fuoco. */
-    private fun bkStartSweep(focusBytes: ByteArray) {
-        val st = bkStack
-        val d0 = bkD0
-        if (st != null) bkExec.execute { st.add(focusBytes, d0, true) }
-        bkPlan = FocusPlan.build(effMin, d0)       // distanza minima EFFETTIVA (con il moltiplicatore scelto nelle impostazioni)
-        bkPlanI = 0
-        bkSweepNext()
-    }
-
-    private fun bkSweepNext() {
-        if (bkStage != 2) return
-        if (bkPlanI >= bkPlan.size) { bkPrepare(); return }
-        bkForceD = bkPlan[bkPlanI]
-        bkMsg("Bokeh: scatto ${bkPlanI + 2} di ${bkPlan.size + 1}…")
+    private fun bkStartSecond() {
+        bkForceD = effMin            // distanza minima EFFETTIVA (con il moltiplicatore scelto nelle impostazioni)
+        bkMsg("Bokeh: secondo scatto…")
         bkRefreshIcons()
         update()
-        bg?.postDelayed({ bkWaitSecond(0) }, 120L)
-    }
-
-    /** Frame dello sweep: il primo (distanza minima) resta a piena qualità come "sfondo" per registrazione e anelli. */
-    private fun bkSweepImage(bytes: ByteArray) {
-        val i = bkPlanI
-        if (i == 0) bkBgBytes = bytes
-        val st = bkStack
-        val d = bkPlan.getOrElse(i) { bkD0 }
-        if (st != null) bkExec.execute { st.add(bytes, d) }      // subito ridotto a grigio: i JPEG non si accumulano in memoria
-        bkPlanI = i + 1
-        bg?.post { bkSweepNext() }
+        bg?.postDelayed({ bkWaitSecond(0) }, 200L)
     }
 
     private fun bkWaitSecond(n: Int) {
         if (bkStage != 2) return
         if ((lensMoving || !bkHaveRes) && n < 30) { bg?.postDelayed({ bkWaitSecond(n + 1) }, 80L); return }
-        val first = bkPlanI == 0
-        // la lente ha finito di muoversi: piccola pausa (più lunga dopo il salto iniziale) e scatto
-        bg?.postDelayed({ if (bkStage == 2) fire(true, if (first) 100 else 85) }, if (first) 250L else 140L)
+        bg?.postDelayed({ if (bkStage == 2) fire(true) }, 250L)    // la lente ha finito di muoversi: piccola pausa e scatto
     }
 
     private fun bkShotFailed() {
-        if (bkStage == 2 && bkFocusBytes != null && bkPlanI < bkPlan.size) {
-            bkPlanI++                                  // frame perso: si prosegue con gli altri
-            bg?.post { bkSweepNext() }
-            return
-        }
         if (bkFocusBytes != null) {
             toast("Secondo scatto non riuscito: salvo la foto a fuoco")
             bkExitSaveFocus()
@@ -2350,17 +2314,14 @@ class MainActivity : Activity() {
         endFlash()
         restoreZoom()
         update()
-        bkMsg("Elaborazione della profondità…")
+        bkMsg("Elaborazione…")
         bkRefreshIcons()
         runOnUiThread { bkView.setImageDrawable(null); bkView.visibility = View.VISIBLE }
         bkExec.execute {
             val cover = makeBmp(f, ori, 4)     // intanto si vede la foto a fuoco, non l'anteprima sfocata
             ui.post { if (gen == bkGen && bkStage >= 3 && cover != null) bkSetBmp(cover) }
             val job = BokehJob(f, g)
-            val stack = bkStack
-            // con una sequenza utilizzabile (>= 6 frame) la profondità è automatica; altrimenti resta il metodo a due scatti
-            val ok = if (stack != null && stack.count() >= 6) job.prepareAuto(stack) else job.prepare()
-            stack?.release()
+            val ok = job.prepare()
             val reason = job.failReason
             ui.post {
                 if (gen != bkGen || bkStage != 3) { bkExec.execute { job.release() }; return@post }
@@ -2776,9 +2737,6 @@ class MainActivity : Activity() {
         bkFocusBytes = null
         bkBgBytes = null
         bkFocusUri = null
-        bkStack?.let { s -> bkExec.execute { s.release() } }
-        bkStack = null
-        bkPlan = FloatArray(0); bkPlanI = 0
         runOnUiThread {
             val j = bkJob
             bkJob = null
