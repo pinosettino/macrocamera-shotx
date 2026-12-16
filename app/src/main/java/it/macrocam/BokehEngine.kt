@@ -63,7 +63,7 @@ private const val RING_OVER = 0.0        // quota del disco che passa anche sopr
 
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
 private const val EDGE_MAX = 14.0       // M=1 -> sfocatura del bordo della maschera: sigma 1 + 14 px a risoluzione LAVORO (~1.4% del lato lungo)
-private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
+private const val B_MAX_FRAC = 0.12     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
 private val FRAZIONI = doubleArrayOf(0.08, 0.18, 0.35, 0.60, 1.0)   // sfocatura dei livelli 1..5, frazione di B
 
@@ -712,35 +712,78 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Le 5 maschere annidate: la 1 è lo sfondo stimato (T, M), le altre nascono vuote; poi si rigiocano i ritocchi. */
+    // Cache delle 5 maschere: dopo un nuovo tratto si applica solo quel tratto, non si rifanno tutti da capo.
+    private var lvMasks: List<Mat>? = null
+    private var lvTau = Double.NaN
+    private var lvEdge = Double.NaN
+    private val lvApplied = ArrayList<FloatArray>()
+
+    /** Le 5 maschere annidate (copie: chi le riceve le rilascia). La 1 è lo sfondo stimato, le altre nascono vuote. */
     private fun makeLevels(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?): List<Mat> {
         val edge = edgeSigma(edgeCursor)
-        val aw = alphaGrab(s, tau, edge)
-        val m1 = Mat(); aw.convertTo(m1, CvType.CV_32F, -1.0, 1.0); aw.release(); clip(m1, 0.0, 1.0)
-        val m = listOf(m1) + List(4) { Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F) }
-        val sg = max(2.0, edge)
-        for (st in strokes.orEmpty()) {
-            val code = st[0].toInt()
-            if (code == 200) {                                  // INVERTI: scambia dentro e fuori nella maschera del livello 1
-                m[0].convertTo(m[0], CvType.CV_32F, -1.0, 1.0)
-                for (j in 1..4) Core.min(m[j], m[0], m[j])      // i livelli superiori restano dentro il primo
-                continue
-            }
-            if (code > 100) {                                   // RIEMPI: indice = livello - 1
-                val i = code - 101
-                if (i in 1..4) m[i - 1].copyTo(m[i])
-                continue
-            }
-            val ac = abs(code); val smart = ac in 21..25            // 21..25 = pennello intelligente
-            val k = (if (smart) ac - 20 else ac) - 1
-            if (k !in 0..4 || st.size < 4) continue
-            val im = imgWork
-            fun pennello(d: Mat, v: Double) { if (smart && im != null) stampSmart(d, im, st, 2, st[1], sg, v) else stamp(d, st, 2, st[1], sg, v) }
-            if (code > 0) {
-                pennello(m[k], 1.0)
-                if (k > 0) Core.min(m[k], m[k - 1], m[k])       // mai oltre il livello inferiore
-            } else for (j in k..4) pennello(m[j], 0.0)
+        val tq = Math.round(tau * 20.0) / 20.0
+        val st = strokes.orEmpty()
+        var cur = lvMasks
+        val valida = cur != null && lvTau == tq && lvEdge == edge && lvApplied.size <= st.size &&
+            lvApplied.indices.all { lvApplied[it] === st[it] }
+        if (!valida) {
+            cur?.forEach { it.release() }
+            val aw = alphaGrab(s, tau, edge)
+            val m1 = Mat(); aw.convertTo(m1, CvType.CV_32F, -1.0, 1.0); aw.release(); clip(m1, 0.0, 1.0)
+            cur = listOf(m1) + List(4) { Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F) }
+            lvMasks = cur; lvTau = tq; lvEdge = edge; lvApplied.clear()
         }
-        return m
+        val m = cur!!
+        val sg = max(2.0, edge)
+        try {
+            for (i in lvApplied.size until st.size) { applicaTratto(m, st[i], sg); lvApplied.add(st[i]) }
+        } catch (t: Throwable) {
+            m.forEach { it.release() }; lvMasks = null; lvApplied.clear()      // cache incoerente: si rifà da capo
+            throw t
+        }
+        return m.map { it.clone() }
+    }
+
+    private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
+        val code = st[0].toInt()
+        if (code == 200) {                                  // INVERTI: scambia dentro e fuori nella maschera del livello 1
+            m[0].convertTo(m[0], CvType.CV_32F, -1.0, 1.0)
+            for (j in 1..4) Core.min(m[j], m[0], m[j])      // i livelli superiori restano dentro il primo
+            return
+        }
+        if (code in 300..304) { riempiZona(m, code - 300, st[1], st[2]); return }   // doppio tap: secchiello
+        if (code > 100) {                                   // RIEMPI globale: indice = livello - 1
+            val i = code - 101
+            if (i in 1..4) m[i - 1].copyTo(m[i])
+            return
+        }
+        val ac = abs(code); val smart = ac in 21..25            // 21..25 = pennello intelligente
+        val k = (if (smart) ac - 20 else ac) - 1
+        if (k !in 0..4 || st.size < 4) return
+        val im = imgWork
+        fun pennello(d: Mat, v: Double) { if (smart && im != null) stampSmart(d, im, st, 2, st[1], sg, v) else stamp(d, st, 2, st[1], sg, v) }
+        if (code > 0) {
+            pennello(m[k], 1.0)
+            if (k > 0) Core.min(m[k], m[k - 1], m[k])       // mai oltre il livello inferiore
+        } else for (j in k..4) pennello(m[j], 0.0)
+    }
+
+    /** Secchiello: la zona collegata del livello inferiore sotto il punto (u, v) passa al livello i. */
+    private fun riempiZona(m: List<Mat>, i: Int, u: Float, v: Float) {
+        if (i !in 1..4) return
+        scoped {
+            val bin = mat(); Imgproc.threshold(m[i - 1], bin, 0.5, 255.0, Imgproc.THRESH_BINARY)
+            val b8 = mat(); bin.convertTo(b8, CvType.CV_8U)
+            val lbl = mat(); Imgproc.connectedComponents(b8, lbl, 4, CvType.CV_32S)
+            val x = (u * lbl.cols()).toInt().coerceIn(0, lbl.cols() - 1)
+            val y = (v * lbl.rows()).toInt().coerceIn(0, lbl.rows() - 1)
+            val l0 = lbl.get(y, x)[0]
+            if (l0 > 0) {
+                val comp = mat(); Core.compare(lbl, Scalar(l0), comp, Core.CMP_EQ)
+                val cf = mat(); comp.convertTo(cf, CvType.CV_32F, 1.0 / 255.0, 0.0)
+                Core.max(m[i], cf, m[i]); Core.min(m[i], m[i - 1], m[i])
+            }
+        }
     }
 
     /**
@@ -873,7 +916,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
-        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.5)
+        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.2)
     }
 
     /** Dati per capire cosa è successo (mostrati dall'app a fine elaborazione). */
@@ -1022,6 +1065,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         sMap?.release(); sMap = null
         imgWork?.release(); imgWork = null
         gcAlpha?.release(); gcAlpha = null
+        lvMasks?.forEach { it.release() }; lvMasks = null
     }
 
     /** Inserisce nel JPEG nuovo il segmento APP1/Exif di quello originale (orientamento, modello, data...). */

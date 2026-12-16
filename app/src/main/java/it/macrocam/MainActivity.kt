@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 55 · filtro bokeh: SAVE non esce dal ritocco"
+private const val BUILD_TAG = "build 56 · filtro bokeh: calcolo incrementale, doppio tap"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -662,6 +662,12 @@ class MainActivity : Activity() {
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
     private var bkTx = 0f; private var bkTy = 0f      // posizione dell'immagine sullo schermo
     private var bkMulti = false                       // nel gesto in corso è comparso un secondo dito
+    private var bkDownT = 0L; private var bkLastTapT = 0L; private var bkLastTapX = 0f; private var bkLastTapY = 0f
+    private var bkTapStroke = false                       // il primo tocco ha lasciato un colpetto
+    private var bkOrigView = false                        // tasto ORIG premuto: si vede la sola foto a fuoco
+    private var bkPrevBmp: Bitmap? = null                 // ultima anteprima (1/2) ricevuta
+    private lateinit var bkSpin: android.widget.ProgressBar
+    private val bkSpinShow = Runnable { if (::bkSpin.isInitialized) bkSpin.visibility = View.VISIBLE }
     private var bkMoved = false                       // il dito si è mosso abbastanza da disegnare
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
@@ -706,7 +712,6 @@ class MainActivity : Activity() {
     private lateinit var bkSizeBtn: TextView
     private lateinit var bkTintBtn: TextView
     private lateinit var bkTopArea: FrameLayout
-    private lateinit var bkSliderT: BokehSlider
     private lateinit var bkSliderB: BokehSlider
     private lateinit var bkSliderM: BokehSlider
     private val bkClic by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_clic) }
@@ -1024,18 +1029,11 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xE61C1C1E.toInt()) }
         }
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
-        bkSliderB = BokehSlider(this, "B").apply { f = 0.6f; onChange = { v -> bkB = v.toDouble(); bkClosePreview() } }        // B si vede solo con i pulsanti 1 e 2
-        bkSliderT = BokehSlider(this, "T", mirrored = true).apply { f = 0.5f; onChange = { v -> bkTau = 0.5 + 3.0 * v; bkRedo.clear(); bkClosePreview(); bkRequestPreview() } }
+        bkSliderB = BokehSlider(this, "B").apply { f = 0.6f; onChange = { v -> bkB = v.toDouble(); bkRefreshSoon() } }        // B si vede solo con i pulsanti 1 e 2
         bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkClosePreview(); bkRequestPreview() } }
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
-        bkSliderT.setOnTouchListener { _, e ->                  // con ritocchi a mano T resta fermo
-            val fermo = bkStrokes.any { it[0].toInt() != 200 } || bkCur != null     // INV non blocca T
-            if (fermo && e.actionMasked == MotionEvent.ACTION_DOWN) toast("T bloccato: torna indietro con ← per cambiarlo")
-            fermo
-        }
-        bkBox.addView(bkSliderT, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
@@ -1053,7 +1051,6 @@ class MainActivity : Activity() {
         bkContourBtn = edBtn("CONTORNO").apply {
             setOnClickListener { bkContour = !bkContour; bkClosePreview(); bkCompose(null); bkView.invalidate(); bkApplyEditUi() }
         }
-        val fillBtn = edBtn("RIEMPI").apply { setOnClickListener { bkFill() } }
         val undoBtn = edBtn("←").apply {
             textSize = 20f
             setOnClickListener { bkStep(bkStrokes, bkRedo) }
@@ -1066,7 +1063,7 @@ class MainActivity : Activity() {
         for (i in 0..4) bkPairBtns.add(edBtn("$i–${i + 1}").apply {
             textSize = 13f; setOnClickListener { bkPair = i; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
         })
-        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, fillBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -1075,7 +1072,7 @@ class MainActivity : Activity() {
             bkEdBar.addView(row, LinearLayout.LayoutParams(MP, WC))
         }
         // pulsante mobile: tenuto premuto mostra il risultato, trascinato si sposta
-        bkPeekBtn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        bkPeekBtn = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; visibility = View.GONE }
         val maniglia = edBtn("≡").apply {
             textSize = 22f
             var lx = 0f; var ly = 0f
@@ -1101,7 +1098,23 @@ class MainActivity : Activity() {
             textSize = 13f
             setOnClickListener { bkRefine = !bkRefine; bkPeekLook(); toast(if (bkRefine) "Rifinitura bordi al salvataggio: attiva" else "Rifinitura bordi al salvataggio: spenta") }
         }
-        for (b in listOf(maniglia) + bkModeBtns + bkRingBtn + invBtn + bkRefineBtn) bkPeekBtn.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
+        val origBtn = edBtn("ORIG").apply {
+            textSize = 11f
+            setOnTouchListener { _, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> bkShowOrig(true)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> bkShowOrig(false)
+                }
+                true
+            }
+        }
+        val colA = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val colB = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (b in listOf(maniglia) + bkModeBtns + origBtn) colA.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
+        for (b in listOf(bkRingBtn, invBtn, bkRefineBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
+        bkPeekBtn.addView(colA); bkPeekBtn.addView(colB, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(4) })
+        bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
+        stage.addView(bkSpin, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
         stage.addView(bkPeekBtn, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.END).apply { topMargin = dp(12); rightMargin = dp(12) })
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
@@ -2345,7 +2358,6 @@ class MainActivity : Activity() {
                 }
                 bkJob = job
                 bkStage = 4
-                bkSliderT.f = 0.5f
                 bkSliderB.f = 0.6f
                 bkB = 0.6
                 bkSliderM.f = 0f
@@ -2453,7 +2465,6 @@ class MainActivity : Activity() {
         }
         (bkRingBtn.background as GradientDrawable).setColor(if (bkRings) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
         (bkRefineBtn.background as GradientDrawable).setColor(if (bkRefine) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
-        bkSliderT.alpha = if (bkStrokes.none { it[0].toInt() != 200 }) 1f else 0.35f
     }
 
     private fun bkTogglePreview(n: Int) {
@@ -2463,6 +2474,10 @@ class MainActivity : Activity() {
     }
 
     /** Chiude l'anteprima e torna alle sagome (senza ricalcolare nulla). */
+    private val bkRefreshRun = Runnable { if (bkOpen != 0) bkRequestPreview() }
+    /** B e simili: se l'anteprima è aperta si ricalcola dopo una breve pausa, senza chiuderla. */
+    private fun bkRefreshSoon() { ui.removeCallbacks(bkRefreshRun); ui.postDelayed(bkRefreshRun, 450) }
+
     private fun bkClosePreview() {
         if (bkOpen == 0) return
         bkOpen = 0
@@ -2484,7 +2499,7 @@ class MainActivity : Activity() {
         bkClosePreview()
         val st = from.removeAt(from.size - 1); to.add(st)
         val code = st[0].toInt()
-        bkPair = if (code == 200) 0 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
+        bkPair = if (code == 200) 0 else if (code in 300..304) code - 300 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
         bkApplyEditUi()
         bkRequestPreview()
     }
@@ -2499,11 +2514,14 @@ class MainActivity : Activity() {
         bkRequestPreview()
     }
 
-    private fun bkFill() {
-        if (bkStage != 4) return
-        if (bkPair == 0) { toast("RIEMPI vale dalla coppia 1–2 in su"); return }
-        bkClosePreview()
-        bkStrokes.add(floatArrayOf((101 + bkPair).toFloat())); bkRedo.clear()
+    /** Doppio tap: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
+    private fun bkDoubleTap(x: Float, y: Float) {
+        if (bkStage != 4 || bkOpen != 0) return
+        if (bkTapStroke && bkStrokes.isNotEmpty() && bkStrokes[bkStrokes.size - 1].size <= 6) bkStrokes.removeAt(bkStrokes.size - 1)   // via il colpetto del primo tocco
+        bkTapStroke = false
+        if (bkPair == 0) { toast("Il doppio tap riempie dalla coppia 1–2 in su"); bkRequestPreview(); return }
+        val p = bkViewToMask(x, y) ?: return
+        bkStrokes.add(floatArrayOf(300f + bkPair, p[0], p[1])); bkRedo.clear()
         bkPeekLook()
         bkRequestPreview()
     }
@@ -2587,6 +2605,7 @@ class MainActivity : Activity() {
             return (c and 0x00FFFFFF) or (a shl 24)
         }
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
+        if (bkOrigView) return
         val lo = l[1]
         lo?.let { cv.drawBitmap(it, 0f, 0f, velo(tono(69, false))) }
         l[2]?.let { cv.drawBitmap(it, 0f, 0f, velo(if (lo == null) tono(77, false) else tono(97, true))) }
@@ -2603,6 +2622,16 @@ class MainActivity : Activity() {
             lo?.let { bordo(it, Color.YELLOW) }
             l[2]?.let { bordo(it, Color.WHITE) }
         }
+    }
+
+    /** Tasto ORIG: finché è premuto si vede la foto a fuoco, senza maschere. */
+    private fun bkShowOrig(on: Boolean) {
+        if (bkStage != 4) return
+        bkOrigView = on
+        val shown = bkShown ?: return
+        bkCompose(null)
+        if (on || bkOpen == 0) bkSetBmp(shown) else bkPrevBmp?.let { bkSetBmp(it) }
+        bkView.invalidate()
     }
 
     private fun bkShowLayers(l: Array<Bitmap?>, deg: Int) {
@@ -2633,6 +2662,7 @@ class MainActivity : Activity() {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 bkMulti = false; bkMoved = false
+                bkDownT = android.os.SystemClock.uptimeMillis()
                 bkDownX = e.x; bkDownY = e.y; bkLastX = e.x; bkLastY = e.y
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -2659,10 +2689,21 @@ class MainActivity : Activity() {
                 if (i < e.pointerCount) { bkLastX = e.getX(i); bkLastY = e.getY(i) }
             }
             MotionEvent.ACTION_UP -> {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (!bkMulti && !bkMoved && now - bkDownT < 300) {          // un tocco breve: forse è la prima metà di un doppio tap
+                    if (now - bkLastTapT < 350 && Math.hypot((bkDownX - bkLastTapX).toDouble(), (bkDownY - bkLastTapY).toDouble()) < dpf(30)) {
+                        bkLastTapT = 0L
+                        bkDoubleTap(bkDownX, bkDownY)
+                        return true
+                    }
+                    bkLastTapT = now; bkLastTapX = bkDownX; bkLastTapY = bkDownY
+                } else bkLastTapT = 0L
                 if (!bkMulti && bkEraserMode != 0 && bkOpen == 0) {
+                    val prima = bkStrokes.size
                     if (!bkMoved) bkStrokeAdd(bkDownX, bkDownY)      // tocco senza trascinare: un colpetto
                     bkStrokeEnd()
-                }
+                    bkTapStroke = !bkMoved && bkStrokes.size > prima
+                } else bkTapStroke = false
             }
             MotionEvent.ACTION_CANCEL -> bkStrokeEnd()
         }
@@ -2675,6 +2716,7 @@ class MainActivity : Activity() {
         if (bkStage != 4) return
         if (bkPrevBusy) { bkPrevAgain = true; return }
         bkPrevBusy = true
+        ui.postDelayed(bkSpinShow, 250)
         val gen = bkGen
         val tau = bkTau
         val b = bkB
@@ -2696,10 +2738,12 @@ class MainActivity : Activity() {
             }
             ui.post {
                 bkPrevBusy = false
+                ui.removeCallbacks(bkSpinShow)
+                bkSpin.visibility = View.GONE
                 if (gen == bkGen && bkStage == 4) {
                     val img = bmp
                     val strati = l
-                    if (img != null && peek == bkOpen) bkSetBmp(img)
+                    if (img != null && peek == bkOpen) { bkPrevBmp = img; bkSetBmp(img) }
                     if (strati != null) {
                         if (bkCur != null) bkStale = true                   // si sta disegnando: si aggiorna a tratto finito
                         else if (bkStrokesSnapshot() != st) bkPrevAgain = true
@@ -2774,6 +2818,8 @@ class MainActivity : Activity() {
         bkFocusUri = null
         bkSavedSig = null
         runOnUiThread {
+            ui.removeCallbacks(bkSpinShow); if (::bkSpin.isInitialized) bkSpin.visibility = View.GONE
+            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L
             val j = bkJob
             bkJob = null
             if (j != null) bkExec.execute { j.release() }
