@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 56 · filtro bokeh: calcolo incrementale, doppio tap"
+private const val BUILD_TAG = "build 57b · filtro bokeh: rilevamento luci con soglia più bassa"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -664,6 +664,7 @@ class MainActivity : Activity() {
     private var bkMulti = false                       // nel gesto in corso è comparso un secondo dito
     private var bkDownT = 0L; private var bkLastTapT = 0L; private var bkLastTapX = 0f; private var bkLastTapY = 0f
     private var bkTapStroke = false                       // il primo tocco ha lasciato un colpetto
+    private var bkRingToastN = -2                        // ultimo numero di luci annunciato
     private var bkOrigView = false                        // tasto ORIG premuto: si vede la sola foto a fuoco
     private var bkPrevBmp: Bitmap? = null                 // ultima anteprima (1/2) ricevuta
     private lateinit var bkSpin: android.widget.ProgressBar
@@ -2743,7 +2744,10 @@ class MainActivity : Activity() {
                 if (gen == bkGen && bkStage == 4) {
                     val img = bmp
                     val strati = l
-                    if (img != null && peek == bkOpen) { bkPrevBmp = img; bkSetBmp(img) }
+                    if (img != null && peek == bkOpen) {
+                        bkPrevBmp = img; bkSetBmp(img)
+                        if (rings && job.ringCount >= 0 && job.ringCount != bkRingToastN) { bkRingToastN = job.ringCount; toast("Luci rilevate: ${job.ringCount}") }
+                    }
                     if (strati != null) {
                         if (bkCur != null) bkStale = true                   // si sta disegnando: si aggiorna a tratto finito
                         else if (bkStrokesSnapshot() != st) bkPrevAgain = true
@@ -2819,7 +2823,7 @@ class MainActivity : Activity() {
         bkSavedSig = null
         runOnUiThread {
             ui.removeCallbacks(bkSpinShow); if (::bkSpin.isInitialized) bkSpin.visibility = View.GONE
-            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L
+            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L; bkRingToastN = -2
             val j = bkJob
             bkJob = null
             if (j != null) bkExec.execute { j.release() }
