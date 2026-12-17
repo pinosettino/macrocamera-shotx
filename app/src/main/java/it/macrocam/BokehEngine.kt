@@ -53,12 +53,12 @@ private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfo
 // Anelli (bokeh dei punti luce), portati da bokeh_blur.py. Il disco viene dalla seconda foto, ridotto o ingrandito fino a R = RING_GROWTH * sigma.
 private const val RING_SENS = 15.0       // soglia di Hough: più bassa = più cerchi (30 ne perdeva uno su tre nelle foto di prova)
 private const val RING_USE_BLOBS = false // rilevatore a macchie chiare: trova anche le luci minuscole ma dà falsi positivi (riflessi sul legno)
-private const val RING_GROWTH = 1.0      // raggio del disco / sigma della sfocatura del livello (B ora ha il doppio del campo: era 2.0)
+private const val RING_GROWTH = 1.7      // raggio del disco / sigma della sfocatura del livello (B ora ha il doppio del campo: era 2.0)
 private const val RING_MIN_ATT = 0.15    // la luce di un disco molto ingrandito non scende sotto questa frazione
 private const val RING_EXP = 1.5         // luminosità ∝ k^-1.5 (k = R / r), come nello script
 private const val RING_SHARPEN = 0.6
-private const val RING_GAIN = 2.0         // moltiplicatore globale della luce dei dischi
-private const val RING_HIGHLIGHT = 3.0   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
+private const val RING_GAIN = 1.1         // moltiplicatore globale della luce dei dischi
+private const val RING_HIGHLIGHT = 1.4   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
 private const val SNAP_TOL = 28.0        // pennello intelligente: distanza di colore (Lab, scala 8 bit) oltre la quale un pixel è "altro"
 private const val RING_BLOB_THR = 28.0   // rilevatore a macchie: quanto deve superare lo sfondo locale (scala 8 bit)
 private const val RING_MAX = 120         // numero massimo di cerchi usati
@@ -66,7 +66,7 @@ private const val RING_OVER = 0.0        // quota del disco che passa anche sopr
 
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
 private const val EDGE_MAX = 14.0       // M=1 -> sfocatura del bordo della maschera: sigma 1 + 14 px a risoluzione LAVORO (~1.4% del lato lungo)
-private const val B_MAX_FRAC = 0.12     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
+private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
 private val FRAZIONI = doubleArrayOf(0.08, 0.18, 0.35, 0.60, 1.0)   // sfocatura dei livelli 1..5, frazione di B
 
@@ -434,7 +434,19 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     }
 
     /** Cerchi (cx, cy, r) in px della seconda foto, rilevati una sola volta con la trasformata di Hough. */
-    private val circles: List<DoubleArray> by lazy {
+    @Volatile var ringSens = RING_SENS                          // soglia di Hough scelta dal cursore: più bassa = più luci
+    private var cCache: List<DoubleArray>? = null
+    private var cSens = Double.NaN
+    private val circles: List<DoubleArray>
+        get() {
+            val c0 = cCache
+            if (c0 != null && cSens == ringSens) return c0
+            val n = detectCircles(ringSens)
+            cCache = n; cSens = ringSens
+            return n
+        }
+
+    private fun detectCircles(sens: Double): List<DoubleArray> {
         val res = ArrayList<DoubleArray>()
         scoped {
             val sc = minOf(1.0, 1500.0 / max(W, H))
@@ -443,7 +455,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             val g2 = mat(); Imgproc.GaussianBlur(gray, g2, Size(5.0, 5.0), 1.5)
             val sh = small.rows()
             val cc = mat()
-            Imgproc.HoughCircles(g2, cc, Imgproc.HOUGH_GRADIENT, 1.0, max(5.0, sh * 0.02), 100.0, RING_SENS,
+            Imgproc.HoughCircles(g2, cc, Imgproc.HOUGH_GRADIENT, 1.0, max(5.0, sh * 0.02), 100.0, sens,
                 max(3, (sh * 0.01).toInt()), (sh * 0.12).toInt())
             for (i in 0 until minOf(cc.cols(), RING_MAX)) { val v = cc.get(0, i); res.add(doubleArrayOf(v[0] / sc, v[1] / sc, v[2] / sc)) }
             // Macchie chiare quasi rotonde: prendono anche dischi minuscoli, ma danno falsi positivi: spento di norma.
@@ -471,7 +483,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             }
             }
         }
-        res
+        return res
     }
 
     fun numCircles(): Int = circles.size
@@ -504,15 +516,6 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         fr.ringSig = DoubleArray(circles.size) { sigmaAt(fr, mp, circles[it][0], circles[it][1], circles[it][2]) }
     }
 
-    /** Per i cerchi di controllo a video: [cx, cy, r, 1 se la luce avrà l'anello, 0 se è fuori dal livello 1]. */
-    fun infoCircoli(mp: List<Mat>): FloatArray {
-        val o = FloatArray(circles.size * 4)
-        for ((i, c) in circles.withIndex()) {
-            o[i * 4] = c[0].toFloat(); o[i * 4 + 1] = c[1].toFloat(); o[i * 4 + 2] = c[2].toFloat()
-            o[i * 4 + 3] = if (livelloAt(mp, c[0], c[1], c[2]) >= 1) 1f else 0f
-        }
-        return o
-    }
 
     /** Somma in luce lineare i dischi della seconda foto, alla dimensione data dal livello, sulle sole bande che li toccano. */
     private fun aggiungiAnelli(accs: List<Mat>, fr: Frame, m: List<Mat>, occl: Mat, x0: Int, y0: Int, bw: Int, bh: Int) {
@@ -781,7 +784,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     @Volatile var ringCount = -1                      // luci rilevate nell'ultima anteprima con gli anelli
     private val lvView = LvCache()                        // maschere per vista e rendering (bordi con M)
     private val lvPres = LvCache()                        // maschere a bordo fisso: decidono quali luci hanno l'anello
-    @Volatile var lastCircles: FloatArray? = null         // cx, cy, r, preso(1/0) per ogni luce, per i cerchi di controllo
 
     /** Le 5 maschere annidate (copie: chi le riceve le rilascia). La 1 è lo sfondo stimato, le altre nascono vuote. */
     private fun makeLevels(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, cache: LvCache = lvView): List<Mat> {
@@ -981,7 +983,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
-        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.2)
+        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.3)
     }
 
     /** Dati per capire cosa è successo (mostrati dall'app a fine elaborazione). */
@@ -1042,7 +1044,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Per disegnare dal vivo: [foto a fuoco, livello inferiore (null nella coppia 0–1), livello superiore].
      *  Le maschere sono a bordo netto, nel canale alfa. Nessuna sfocatura viene calcolata qui. */
-    fun layers(tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, pair: Int, rings: Boolean = false): Array<Bitmap?>? {
+    fun layers(tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, pair: Int): Array<Bitmap?>? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val m = makeLevels(s, tau, edgeCursor, strokes)
@@ -1065,17 +1067,14 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 res[2] = maschera(m[pair])
             }
         } finally { m.forEach { it.release() } }
-        if (rings) {
-            val mp = makeLevels(s, tau, 0.0, strokes, lvPres)
-            try { lastCircles = c.infoCircoli(mp) } finally { mp.forEach { it.release() } }
-        } else lastCircles = null
         return res
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false, rings: Boolean = false): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false, rings: Boolean = false, ringSens: Double = RING_SENS): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
+        c.ringSens = ringSens
         if (rings) ringCount = c.numCircles()
         val m = makeLevels(s, tau, edgeCursor, strokes)
         var fr: Frame? = null
@@ -1096,7 +1095,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
     fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null,
-                    spread: Boolean = false, rings: Boolean = false, refine: Boolean = false): ByteArray? {
+                    spread: Boolean = false, rings: Boolean = false, refine: Boolean = false, ringSens: Double = RING_SENS): ByteArray? {
         val s = sMap ?: return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
@@ -1107,6 +1106,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val rx = f.cols().toDouble() / p.cols(); val ry = f.rows().toDouble() / p.rows()
             val wF = doubleArrayOf(wPrev[0], wPrev[1], wPrev[2] * rx, wPrev[3], wPrev[4], wPrev[5] * ry)
             c = Composer(f, g, wF, sbFrac)
+            c.ringSens = ringSens
             val lv = makeLevels(s, tau, edgeCursor, strokes); m = lv
             fr = c.build(lv[0], extraFrac(bCursor), frazioni(lv, spread), rings)
             if (rings) { val mp = makeLevels(s, tau, 0.0, strokes, lvPres); try { c.preparaAnelli(fr, mp) } finally { mp.forEach { it.release() } } }
