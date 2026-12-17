@@ -380,10 +380,18 @@ private fun convertSrgb(x: Mat, toLinear: Boolean) {
     }
 }
 
+private class LvCache {
+    var masks: List<Mat>? = null
+    var tau = Double.NaN
+    var edge = Double.NaN
+    val applied = ArrayList<FloatArray>()
+}
+
 private class Frame(val aS: Mat) {
     val ringS = Mat()
     val bS = ArrayList<Mat>()          // sfondo sintetico a bassa risoluzione (canali B,G,R)
     val fondoBlur = ArrayList<Mat>()   // sfondo completo con sfocatura extra (solo se B > 0)
+    var ringSig: DoubleArray? = null  // sigma di ogni cerchio (da maschere a bordo fisso, indipendenti da M)
     val sig = DoubleArray(6)           // sigma (px a piena risoluzione) dei livelli 0..5
     val mid = ArrayList<Mat>()         // livelli intermedi 1/4, 1/2, 3/4 (B,G,R per ciascuno), solo se c'è il pennello LIVELLO
     fun release() {
@@ -472,13 +480,13 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
      * Sigma della sfocatura (px a piena risoluzione) nella zona della luce. Il livello è netto (0..5) e si ricava dalla
      * media di ogni maschera su metà disco: così la dimensione non dipende dalla sfumatura dei bordi (M). 0 = nitido.
      */
-    private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double, r: Double): Double {
+    private fun livelloAt(m: List<Mat>, cx: Double, cy: Double, r: Double): Int {
         val cols = m[0].cols(); val rows = m[0].rows()
         val ux = cx / W * cols; val uy = cy / H * rows
         val rm = max(2.0, 0.5 * r * cols / W)
         val x0 = max(0, (ux - rm).toInt()); val y0 = max(0, (uy - rm).toInt())
         val x1 = minOf(cols, (ux + rm).toInt() + 1); val y1 = minOf(rows, (uy + rm).toInt() + 1)
-        if (x1 - x0 < 1 || y1 - y0 < 1) return 0.0
+        if (x1 - x0 < 1 || y1 - y0 < 1) return 0
         var livello = 0
         for (k in 0..4) {
             val roi = m[k].submat(y0, y1, x0, x1)
@@ -486,14 +494,31 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             roi.release()
             if (media > 0.5) livello = k + 1 else break          // le maschere sono annidate: si ferma alla prima che non copre
         }
-        return fr.sig[livello]
+        return livello
+    }
+
+    private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double, r: Double): Double = fr.sig[livelloAt(m, cx, cy, r)]
+
+    /** Calcola il sigma di ogni cerchio con maschere a bordo fisso, così muovere M non cambia quali luci hanno l'anello. */
+    fun preparaAnelli(fr: Frame, mp: List<Mat>) {
+        fr.ringSig = DoubleArray(circles.size) { sigmaAt(fr, mp, circles[it][0], circles[it][1], circles[it][2]) }
+    }
+
+    /** Per i cerchi di controllo a video: [cx, cy, r, 1 se la luce avrà l'anello, 0 se è fuori dal livello 1]. */
+    fun infoCircoli(mp: List<Mat>): FloatArray {
+        val o = FloatArray(circles.size * 4)
+        for ((i, c) in circles.withIndex()) {
+            o[i * 4] = c[0].toFloat(); o[i * 4 + 1] = c[1].toFloat(); o[i * 4 + 2] = c[2].toFloat()
+            o[i * 4 + 3] = if (livelloAt(mp, c[0], c[1], c[2]) >= 1) 1f else 0f
+        }
+        return o
     }
 
     /** Somma in luce lineare i dischi della seconda foto, alla dimensione data dal livello, sulle sole bande che li toccano. */
     private fun aggiungiAnelli(accs: List<Mat>, fr: Frame, m: List<Mat>, occl: Mat, x0: Int, y0: Int, bw: Int, bh: Int) {
         val lista = ArrayList<DoubleArray>()
-        for (cc in circles) {
-            val sg = sigmaAt(fr, m, cc[0], cc[1], cc[2])
+        for ((idx, cc) in circles.withIndex()) {
+            val sg = fr.ringSig?.getOrNull(idx) ?: sigmaAt(fr, m, cc[0], cc[1], cc[2])
             if (sg < 0.5 || cc[2] > 520) continue
             val R = RING_GROWTH * sg; val e = 1.5 * R + 2
             if (cc[0] + e < x0 || cc[0] - e > x0 + bw || cc[1] + e < y0 || cc[1] - e > y0 + bh) continue
@@ -754,32 +779,31 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     /** Le 5 maschere annidate: la 1 è lo sfondo stimato (T, M), le altre nascono vuote; poi si rigiocano i ritocchi. */
     // Cache delle 5 maschere: dopo un nuovo tratto si applica solo quel tratto, non si rifanno tutti da capo.
     @Volatile var ringCount = -1                      // luci rilevate nell'ultima anteprima con gli anelli
-    private var lvMasks: List<Mat>? = null
-    private var lvTau = Double.NaN
-    private var lvEdge = Double.NaN
-    private val lvApplied = ArrayList<FloatArray>()
+    private val lvView = LvCache()                        // maschere per vista e rendering (bordi con M)
+    private val lvPres = LvCache()                        // maschere a bordo fisso: decidono quali luci hanno l'anello
+    @Volatile var lastCircles: FloatArray? = null         // cx, cy, r, preso(1/0) per ogni luce, per i cerchi di controllo
 
     /** Le 5 maschere annidate (copie: chi le riceve le rilascia). La 1 è lo sfondo stimato, le altre nascono vuote. */
-    private fun makeLevels(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?): List<Mat> {
+    private fun makeLevels(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, cache: LvCache = lvView): List<Mat> {
         val edge = edgeSigma(edgeCursor)
         val tq = Math.round(tau * 20.0) / 20.0
         val st = strokes.orEmpty()
-        var cur = lvMasks
-        val valida = cur != null && lvTau == tq && lvEdge == edge && lvApplied.size <= st.size &&
-            lvApplied.indices.all { lvApplied[it] === st[it] }
+        var cur = cache.masks
+        val valida = cur != null && cache.tau == tq && cache.edge == edge && cache.applied.size <= st.size &&
+            cache.applied.indices.all { cache.applied[it] === st[it] }
         if (!valida) {
             cur?.forEach { it.release() }
             val aw = alphaGrab(s, tau, edge)
             val m1 = Mat(); aw.convertTo(m1, CvType.CV_32F, -1.0, 1.0); aw.release(); clip(m1, 0.0, 1.0)
             cur = listOf(m1) + List(4) { Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F) }
-            lvMasks = cur; lvTau = tq; lvEdge = edge; lvApplied.clear()
+            cache.masks = cur; cache.tau = tq; cache.edge = edge; cache.applied.clear()
         }
         val m = cur!!
         val sg = max(2.0, edge)
         try {
-            for (i in lvApplied.size until st.size) { applicaTratto(m, st[i], sg); lvApplied.add(st[i]) }
+            for (i in cache.applied.size until st.size) { applicaTratto(m, st[i], sg); cache.applied.add(st[i]) }
         } catch (t: Throwable) {
-            m.forEach { it.release() }; lvMasks = null; lvApplied.clear()      // cache incoerente: si rifà da capo
+            m.forEach { it.release() }; cache.masks = null; cache.applied.clear()      // cache incoerente: si rifà da capo
             throw t
         }
         return m.map { it.clone() }
@@ -1018,7 +1042,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Per disegnare dal vivo: [foto a fuoco, livello inferiore (null nella coppia 0–1), livello superiore].
      *  Le maschere sono a bordo netto, nel canale alfa. Nessuna sfocatura viene calcolata qui. */
-    fun layers(tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, pair: Int): Array<Bitmap?>? {
+    fun layers(tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, pair: Int, rings: Boolean = false): Array<Bitmap?>? {
         val c = comp ?: return null
         val s = sMap ?: return null
         val m = makeLevels(s, tau, edgeCursor, strokes)
@@ -1041,6 +1065,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 res[2] = maschera(m[pair])
             }
         } finally { m.forEach { it.release() } }
+        if (rings) {
+            val mp = makeLevels(s, tau, 0.0, strokes, lvPres)
+            try { lastCircles = c.infoCircoli(mp) } finally { mp.forEach { it.release() } }
+        } else lastCircles = null
         return res
     }
 
@@ -1055,6 +1083,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val rgba = Mat()
         try {
             fr = c.build(m[0], extraFrac(bCursor), frazioni(m, spread), rings)
+            if (rings) { val mp = makeLevels(s, tau, 0.0, strokes, lvPres); try { c.preparaAnelli(fr, mp) } finally { mp.forEach { it.release() } } }
             c.renderBand(fr, m, 0, 0, c.W, c.H, out, rings)
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
@@ -1080,6 +1109,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             c = Composer(f, g, wF, sbFrac)
             val lv = makeLevels(s, tau, edgeCursor, strokes); m = lv
             fr = c.build(lv[0], extraFrac(bCursor), frazioni(lv, spread), rings)
+            if (rings) { val mp = makeLevels(s, tau, 0.0, strokes, lvPres); try { c.preparaAnelli(fr, mp) } finally { mp.forEach { it.release() } } }
             out = Mat(c.H, c.W, CvType.CV_8UC3)
             val bandH = max(16, 1_500_000 / c.W)
             var y = 0
@@ -1107,7 +1137,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         sMap?.release(); sMap = null
         imgWork?.release(); imgWork = null
         gcAlpha?.release(); gcAlpha = null
-        lvMasks?.forEach { it.release() }; lvMasks = null
+        for (cch in listOf(lvView, lvPres)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.applied.clear() }
     }
 
     /** Inserisce nel JPEG nuovo il segmento APP1/Exif di quello originale (orientamento, modello, data...). */

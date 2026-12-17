@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 58 · filtro bokeh: anelli indipendenti da M"
+private const val BUILD_TAG = "build 59 · filtro bokeh: cerchi di controllo"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -664,6 +664,7 @@ class MainActivity : Activity() {
     private var bkMulti = false                       // nel gesto in corso è comparso un secondo dito
     private var bkDownT = 0L; private var bkLastTapT = 0L; private var bkLastTapX = 0f; private var bkLastTapY = 0f
     private var bkTapStroke = false                       // il primo tocco ha lasciato un colpetto
+    private var bkCircles: FloatArray? = null              // luci rilevate: cx, cy, r, preso
     private var bkRingToastN = -2                        // ultimo numero di luci annunciato
     private var bkOrigView = false                        // tasto ORIG premuto: si vede la sola foto a fuoco
     private var bkPrevBmp: Bitmap? = null                 // ultima anteprima (1/2) ricevuta
@@ -1092,7 +1093,7 @@ class MainActivity : Activity() {
         for (n in 1..2) bkModeBtns.add(edBtn("$n").apply { textSize = 18f; setOnClickListener { bkTogglePreview(n) } })
         bkRingBtn = edBtn("◎").apply {
             textSize = 20f
-            setOnClickListener { bkRings = !bkRings; bkPeekLook(); if (bkOpen != 0) bkRequestPreview() }
+            setOnClickListener { bkRings = !bkRings; bkPeekLook(); bkRequestPreview() }
         }
         val invBtn = edBtn("INV").apply { textSize = 13f; setOnClickListener { bkInvert() } }
         bkRefineBtn = edBtn("RIF").apply {
@@ -2623,6 +2624,11 @@ class MainActivity : Activity() {
             lo?.let { bordo(it, Color.YELLOW) }
             l[2]?.let { bordo(it, Color.WHITE) }
         }
+        if (bkRings) bkCircles?.let { c ->               // cerchi di controllo: verde = avrà l'anello, magenta = fuori dal livello 1
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f }
+            var i = 0
+            while (i + 3 < c.size) { p.color = if (c[i + 3] > 0.5f) Color.GREEN else Color.MAGENTA; cv.drawCircle(c[i], c[i + 1], c[i + 2], p); i += 4 }
+        }
     }
 
     /** Tasto ORIG: finché è premuto si vede la foto a fuoco, senza maschere. */
@@ -2732,7 +2738,7 @@ class MainActivity : Activity() {
             var l: Array<Bitmap?>? = null
             try {
                 if (peek != 0) bmp = job.preview(tau, b, edge, st, peek == 2, rings)?.let { rotateBmp(it, ori) }
-                else l = job.layers(tau, edge, st, pair)
+                else l = job.layers(tau, edge, st, pair, rings)
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "errore anteprima", t)
                 ui.post { toast("Anteprima: ${t.javaClass.simpleName} ${t.message ?: ""}") }
@@ -2751,7 +2757,15 @@ class MainActivity : Activity() {
                     if (strati != null) {
                         if (bkCur != null) bkStale = true                   // si sta disegnando: si aggiorna a tratto finito
                         else if (bkStrokesSnapshot() != st) bkPrevAgain = true
-                        else bkShowLayers(strati, ori)
+                        else {
+                            bkCircles = if (rings) job.lastCircles else null
+                            bkShowLayers(strati, ori)
+                            val cc = bkCircles
+                            if (cc != null) {
+                                val tot = cc.size / 4; val prese = (0 until tot).count { cc[it * 4 + 3] > 0.5f }
+                                if (tot * 100 + prese != bkRingToastN) { bkRingToastN = tot * 100 + prese; toast("Luci: $prese con l'anello su $tot rilevate") }
+                            }
+                        }
                     }
                 }
                 if (bkPrevAgain) { bkPrevAgain = false; bkRequestPreview() }
@@ -2823,7 +2837,7 @@ class MainActivity : Activity() {
         bkSavedSig = null
         runOnUiThread {
             ui.removeCallbacks(bkSpinShow); if (::bkSpin.isInitialized) bkSpin.visibility = View.GONE
-            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L; bkRingToastN = -2
+            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L; bkRingToastN = -2; bkCircles = null
             val j = bkJob
             bkJob = null
             if (j != null) bkExec.execute { j.release() }
