@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 60 · filtro bokeh: cursore luci, B più contenuto"
+private const val BUILD_TAG = "build 61 · filtro bokeh: anelli come nello script originale"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -715,7 +715,7 @@ class MainActivity : Activity() {
     private lateinit var bkTopArea: FrameLayout
     private lateinit var bkSliderB: BokehSlider
     private lateinit var bkSliderR: BokehSlider
-    private var bkRingTol = 0.7f                      // tolleranza di rilevamento delle luci (0 = severa, 1 = larga)
+    private var bkRingTol = 0.3f                      // tolleranza di rilevamento delle luci (0 = severa, 1 = larga)
     private lateinit var bkSliderM: BokehSlider
     private val bkClic by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_clic) }
     private val bkSaveBmp by lazy { BitmapFactory.decodeResource(resources, R.drawable.bokeh_save) }
@@ -1037,7 +1037,7 @@ class MainActivity : Activity() {
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
-        bkSliderR = BokehSlider(this, "R").apply { f = 0.7f; onChange = { v -> bkRingTol = v; bkRefreshSoon() }; visibility = View.GONE }
+        bkSliderR = BokehSlider(this, "R").apply { f = 0.3f; onChange = { v -> bkRingTol = v; bkRefreshSoon() }; visibility = View.GONE }
         bkBox.addView(bkSliderR, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
@@ -2363,7 +2363,7 @@ class MainActivity : Activity() {
                 bkJob = job
                 bkStage = 4
                 bkSliderB.f = 0.6f
-                bkSliderR.f = 0.7f; bkRingTol = 0.7f
+                bkSliderR.f = 0.3f; bkRingTol = 0.3f
                 bkB = 0.6
                 bkSliderM.f = 0f
                 bkEdge = 0.0

@@ -50,15 +50,15 @@ import kotlin.math.sqrt
  */
 
 private const val LAVORO = 1000.0       // lato lungo di lavoro per mappa di sfocatura e alpha
-// Anelli (bokeh dei punti luce), portati da bokeh_blur.py. Il disco viene dalla seconda foto, ridotto o ingrandito fino a R = RING_GROWTH * sigma.
+// Anelli (bokeh dei punti luce), come in bokeh_blur.py: il disco viene dalla foto a fuoco e si ingrandisce da r a R = r + RING_GROWTH * sigma.
 private const val RING_SENS = 15.0       // soglia di Hough: più bassa = più cerchi (30 ne perdeva uno su tre nelle foto di prova)
 private const val RING_USE_BLOBS = false // rilevatore a macchie chiare: trova anche le luci minuscole ma dà falsi positivi (riflessi sul legno)
-private const val RING_GROWTH = 1.7      // raggio del disco / sigma della sfocatura del livello (B ora ha il doppio del campo: era 2.0)
-private const val RING_MIN_ATT = 0.15    // la luce di un disco molto ingrandito non scende sotto questa frazione
+private const val RING_GROWTH = 1.0      // raggio del disco / sigma della sfocatura del livello (B ora ha il doppio del campo: era 2.0)
+private const val RING_MIN_ATT = 0.0    // la luce di un disco molto ingrandito non scende sotto questa frazione
 private const val RING_EXP = 1.5         // luminosità ∝ k^-1.5 (k = R / r), come nello script
 private const val RING_SHARPEN = 0.6
-private const val RING_GAIN = 1.1         // moltiplicatore globale della luce dei dischi
-private const val RING_HIGHLIGHT = 1.4   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
+private const val RING_GAIN = 1.0         // moltiplicatore globale della luce dei dischi
+private const val RING_HIGHLIGHT = 1.0   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
 private const val SNAP_TOL = 28.0        // pennello intelligente: distanza di colore (Lab, scala 8 bit) oltre la quale un pixel è "altro"
 private const val RING_BLOB_THR = 28.0   // rilevatore a macchie: quanto deve superare lo sfondo locale (scala 8 bit)
 private const val RING_MAX = 120         // numero massimo di cerchi usati
@@ -450,7 +450,9 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         val res = ArrayList<DoubleArray>()
         scoped {
             val sc = minOf(1.0, 1500.0 / max(W, H))
-            val small = mat(); if (sc < 1.0) Imgproc.resize(bg, small, Size(0.0, 0.0), sc, sc, Imgproc.INTER_AREA) else bg.copyTo(small)
+            val sw = max(8, (W * sc).roundToInt()); val sh0 = max(8, (H * sc).roundToInt())
+            val fs = mat(); Imgproc.resize(fuoco, fs, Size(sw.toDouble(), sh0.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            val small = mat(); warpBand(fs, wm, sc, 0, 0, sw, sh0, small, Imgproc.INTER_LINEAR)       // foto a fuoco nella geometria di uscita
             val gray = mat(); Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
             val g2 = mat(); Imgproc.GaussianBlur(gray, g2, Size(5.0, 5.0), 1.5)
             val sh = small.rows()
@@ -523,7 +525,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         for ((idx, cc) in circles.withIndex()) {
             val sg = fr.ringSig?.getOrNull(idx) ?: sigmaAt(fr, m, cc[0], cc[1], cc[2])
             if (sg < 0.5 || cc[2] > 520) continue
-            val R = RING_GROWTH * sg; val e = 1.5 * R + 2
+            val R = cc[2] + RING_GROWTH * sg; val e = 1.5 * R + 2
             if (cc[0] + e < x0 || cc[0] - e > x0 + bw || cc[1] + e < y0 || cc[1] - e > y0 + bh) continue
             lista.add(doubleArrayOf(cc[0], cc[1], cc[2], R))
         }
@@ -537,14 +539,15 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 val sx0 = max(0, cx.toInt() - hh); val sy0 = max(0, cy.toInt() - hh)
                 val sx1 = minOf(W, cx.toInt() + hh + 1); val sy1 = minOf(H, cy.toInt() + hh + 1)
                 if (sx1 - sx0 < 4 || sy1 - sy0 < 4) continue
-                val crop = mat(); track(bg.submat(sy0, sy1, sx0, sx1)).convertTo(crop, CvType.CV_32FC3, 1.0 / 255.0)
+                val crop8 = mat(); warpBand(fuoco, wm, 1.0, sx0, sy0, sx1 - sx0, sy1 - sy0, crop8, Imgproc.INTER_LINEAR)
+                val crop = mat(); crop8.convertTo(crop, CvType.CV_32FC3, 1.0 / 255.0)
                 srgbToLinear(crop)
                 // sfondo da sottrarre: media + mezza deviazione standard sull'anello attorno alla luce
                 val ring = track(Mat.zeros(crop.rows(), crop.cols(), CvType.CV_8U))
                 Imgproc.circle(ring, Point(cx - sx0, cy - sy0), (1.95 * r).roundToInt(), Scalar(255.0), max(1, (0.3 * r).roundToInt()))
                 val mean = MatOfDouble(); val std = MatOfDouble(); Core.meanStdDev(crop, mean, std, ring)
                 val mu = mean.toArray(); val sd = std.toArray(); mean.release(); std.release()
-                val sub = Scalar(mu[0] + 0.25 * sd[0], mu[1] + 0.25 * sd[1], mu[2] + 0.25 * sd[2])
+                val sub = Scalar(mu[0] + 0.52 * sd[0], mu[1] + 0.52 * sd[1], mu[2] + 0.52 * sd[2])
                 if (k < 1.0) Imgproc.GaussianBlur(crop, crop, Size(0.0, 0.0), 0.5 / k)      // antialias nel rimpicciolire
                 val half = 1.5 * R + 2
                 val rx0 = max(x0, floor(cx - half).toInt()); val ry0 = max(y0, floor(cy - half).toInt())
@@ -580,7 +583,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 val occ = track(occl.submat(ry0 - y0, ry1 - y0, rx0 - x0, rx1 - x0))      // il soggetto copre le luci
                 val occ2 = mat(); occ.convertTo(occ2, CvType.CV_32F, 1.0 - RING_OVER, RING_OVER)
                 val wmk = mat(); Core.multiply(mk1, occ2, wmk)
-                wmk.convertTo(wmk, CvType.CV_32F, minOf(6.0, maxOf(RING_MIN_ATT, Math.pow(k, -RING_EXP))) * RING_GAIN, 0.0)
+                wmk.convertTo(wmk, CvType.CV_32F, Math.pow(k, -RING_EXP) * RING_GAIN, 0.0)
                 val w3 = mat(); Core.merge(listOf(wmk, wmk, wmk), w3)
                 Core.multiply(light, w3, light)
                 val dst = track(bgr.submat(ry0 - y0, ry1 - y0, rx0 - x0, rx1 - x0))
