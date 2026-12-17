@@ -468,21 +468,32 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 
     fun numCircles(): Int = circles.size
 
-    /** Sigma della sfocatura (px a piena risoluzione) nel punto, dalle maschere annidate. 0 = nitido. */
-    private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double): Double {
-        val u = (cx / W * m[0].cols()).toInt().coerceIn(0, m[0].cols() - 1)
-        val v = (cy / H * m[0].rows()).toInt().coerceIn(0, m[0].rows() - 1)
-        val mv = DoubleArray(5) { m[it].get(v, u)[0] }
-        var sgm = 0.0
-        for (n in 1..5) sgm += (if (n < 5) mv[n - 1] - mv[n] else mv[4]).coerceIn(0.0, 1.0) * fr.sig[n]
-        return sgm
+    /**
+     * Sigma della sfocatura (px a piena risoluzione) nella zona della luce. Il livello è netto (0..5) e si ricava dalla
+     * media di ogni maschera su metà disco: così la dimensione non dipende dalla sfumatura dei bordi (M). 0 = nitido.
+     */
+    private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double, r: Double): Double {
+        val cols = m[0].cols(); val rows = m[0].rows()
+        val ux = cx / W * cols; val uy = cy / H * rows
+        val rm = max(2.0, 0.5 * r * cols / W)
+        val x0 = max(0, (ux - rm).toInt()); val y0 = max(0, (uy - rm).toInt())
+        val x1 = minOf(cols, (ux + rm).toInt() + 1); val y1 = minOf(rows, (uy + rm).toInt() + 1)
+        if (x1 - x0 < 1 || y1 - y0 < 1) return 0.0
+        var livello = 0
+        for (k in 0..4) {
+            val roi = m[k].submat(y0, y1, x0, x1)
+            val media = Core.mean(roi).`val`[0]
+            roi.release()
+            if (media > 0.5) livello = k + 1 else break          // le maschere sono annidate: si ferma alla prima che non copre
+        }
+        return fr.sig[livello]
     }
 
     /** Somma in luce lineare i dischi della seconda foto, alla dimensione data dal livello, sulle sole bande che li toccano. */
     private fun aggiungiAnelli(accs: List<Mat>, fr: Frame, m: List<Mat>, occl: Mat, x0: Int, y0: Int, bw: Int, bh: Int) {
         val lista = ArrayList<DoubleArray>()
         for (cc in circles) {
-            val sg = sigmaAt(fr, m, cc[0], cc[1])
+            val sg = sigmaAt(fr, m, cc[0], cc[1], cc[2])
             if (sg < 0.5 || cc[2] > 520) continue
             val R = RING_GROWTH * sg; val e = 1.5 * R + 2
             if (cc[0] + e < x0 || cc[0] - e > x0 + bw || cc[1] + e < y0 || cc[1] - e > y0 + bh) continue
