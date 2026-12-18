@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 61 · filtro bokeh: anelli come nello script originale"
+private const val BUILD_TAG = "build 64 · filtro bokeh: dischi dal secondo scatto"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -664,6 +664,9 @@ class MainActivity : Activity() {
     private var bkMulti = false                       // nel gesto in corso è comparso un secondo dito
     private var bkDownT = 0L; private var bkLastTapT = 0L; private var bkLastTapX = 0f; private var bkLastTapY = 0f
     private var bkTapStroke = false                       // il primo tocco ha lasciato un colpetto
+    private var bkLightMode = false                      // modalità LUCI: si vedono e si ritoccano le luci degli anelli
+    private var bkLights: FloatArray? = null              // luci attive: cx, cy, r (foto a fuoco)
+    private lateinit var bkLightBtn: TextView
     private var bkRingToastN = -2                        // ultimo numero di luci annunciato
     private var bkOrigView = false                        // tasto ORIG premuto: si vede la sola foto a fuoco
     private var bkPrevBmp: Bitmap? = null                 // ultima anteprima (1/2) ricevuta
@@ -1052,6 +1055,13 @@ class MainActivity : Activity() {
         bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
         bkTintBtn = edBtn("COLORE").apply { setOnClickListener { bkGreen = !bkGreen; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
+        bkLightBtn = edBtn("LUCI").apply {
+            setOnClickListener {
+                bkLightMode = !bkLightMode
+                if (bkLightMode) { bkRings = true; bkPeekLook() }
+                bkClosePreview(); bkApplyEditUi(); bkRequestPreview()
+            }
+        }
         bkSmartBtn = edBtn("SMART").apply { setOnClickListener { bkSmart = !bkSmart; bkApplyEditUi() } }
         bkContourBtn = edBtn("CONTORNO").apply {
             setOnClickListener { bkContour = !bkContour; bkClosePreview(); bkCompose(null); bkView.invalidate(); bkApplyEditUi() }
@@ -1066,13 +1076,13 @@ class MainActivity : Activity() {
         bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkPairBtns.clear()
         for (i in 0..4) bkPairBtns.add(edBtn("$i–${i + 1}").apply {
-            textSize = 13f; setOnClickListener { bkPair = i; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
+            textSize = 13f; setOnClickListener { bkPair = i; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
         })
-        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn + bkLightBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
-                row.addView(b, LinearLayout.LayoutParams(0, dp(46), if (b === bkContourBtn) 1.6f else if (b === bkSmartBtn) 1.3f else 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(4) })
+                row.addView(b, LinearLayout.LayoutParams(0, dp(46), if (b === bkContourBtn) 1.5f else if (b === bkSmartBtn) 1.2f else if (b === bkLightBtn) 1.1f else 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(4) })
             }
             bkEdBar.addView(row, LinearLayout.LayoutParams(MP, WC))
         }
@@ -2440,7 +2450,8 @@ class MainActivity : Activity() {
         fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie maschera
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
-        bkPairBtns.forEachIndexed { i, b -> look(b, i == bkPair, 0xE61565C0.toInt()) }
+        bkPairBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
+        look(bkLightBtn, bkLightMode, 0xE62E7D32.toInt())
         look(bkTintBtn, true, if (bkGreen) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
@@ -2480,7 +2491,7 @@ class MainActivity : Activity() {
     }
 
     /** Chiude l'anteprima e torna alle sagome (senza ricalcolare nulla). */
-    private val bkRefreshRun = Runnable { if (bkOpen != 0) bkRequestPreview() }
+    private val bkRefreshRun = Runnable { if (bkOpen != 0 || bkLightMode) bkRequestPreview() }
     /** B e simili: se l'anteprima è aperta si ricalcola dopo una breve pausa, senza chiuderla. */
     private fun bkRefreshSoon() { ui.removeCallbacks(bkRefreshRun); ui.postDelayed(bkRefreshRun, 450) }
 
@@ -2505,7 +2516,11 @@ class MainActivity : Activity() {
         bkClosePreview()
         val st = from.removeAt(from.size - 1); to.add(st)
         val code = st[0].toInt()
-        bkPair = if (code == 200) 0 else if (code in 300..304) code - 300 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
+        if (code in 410..411) bkLightMode = true
+        else {
+            bkLightMode = false
+            bkPair = if (code == 200) 0 else if (code in 300..304) code - 300 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
+        }
         bkApplyEditUi()
         bkRequestPreview()
     }
@@ -2513,7 +2528,7 @@ class MainActivity : Activity() {
 
     /** Doppio tap: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
     private fun bkDoubleTap(x: Float, y: Float) {
-        if (bkStage != 4 || bkOpen != 0) return
+        if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
         if (bkTapStroke && bkStrokes.isNotEmpty() && bkStrokes[bkStrokes.size - 1].size <= 6) bkStrokes.removeAt(bkStrokes.size - 1)   // via il colpetto del primo tocco
         bkTapStroke = false
         if (bkPair == 0) { toast("Il doppio tap riempie dalla coppia 1–2 in su"); bkRequestPreview(); return }
@@ -2546,7 +2561,9 @@ class MainActivity : Activity() {
         var cur = bkCur
         if (cur == null) {
             cur = ArrayList()
-            cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1 + (if (bkSmart) 20 else 0))).toFloat()); cur.add(bkBrushFrac())
+            if (bkLightMode) cur.add(if (bkEraserMode == 2) 411f else 410f)      // luci: + ne aggiunge una, − toglie quelle sotto il pennello
+            else cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1 + (if (bkSmart) 20 else 0))).toFloat())
+            cur.add(bkBrushFrac())
             bkCur = cur
         }
         val n = cur.size
@@ -2567,6 +2584,7 @@ class MainActivity : Activity() {
 
     /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
     private fun bkLiveDraw(p: FloatArray) {
+        if (bkLightMode) return                       // sulle luci si vede il risultato a dito alzato
         val l = bkLive ?: return
         val up = l[2] ?: return
         val x = p[0] * up.width; val y = p[1] * up.height
@@ -2618,6 +2636,12 @@ class MainActivity : Activity() {
             }
             lo?.let { bordo(it, Color.YELLOW) }
             l[2]?.let { bordo(it, Color.WHITE) }
+        }
+        if (bkLightMode) bkLights?.let { c ->            // maschera delle luci: macchie verdi sopra la foto a fuoco
+            val pf = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.argb(95, 60, 220, 90) }
+            val ps = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f; color = Color.argb(230, 60, 220, 90) }
+            var i = 0
+            while (i + 2 < c.size) { cv.drawCircle(c[i], c[i + 1], c[i + 2], pf); cv.drawCircle(c[i], c[i + 1], c[i + 2], ps); i += 3 }
         }
     }
 
@@ -2722,6 +2746,7 @@ class MainActivity : Activity() {
         val peek = bkOpen
         val rings = bkRings
         val ringSens = 32.0 - 24.0 * bkRingTol
+        val lightsMode = bkLightMode
         val pair = bkPair
         val ori = bkFocusOri
         bkExec.execute {
@@ -2729,7 +2754,7 @@ class MainActivity : Activity() {
             var l: Array<Bitmap?>? = null
             try {
                 if (peek != 0) bmp = job.preview(tau, b, edge, st, peek == 2, rings, ringSens)?.let { rotateBmp(it, ori) }
-                else l = job.layers(tau, edge, st, pair)
+                else l = job.layers(tau, edge, st, pair, lightsMode, ringSens)
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "errore anteprima", t)
                 ui.post { toast("Anteprima: ${t.javaClass.simpleName} ${t.message ?: ""}") }
@@ -2748,7 +2773,7 @@ class MainActivity : Activity() {
                     if (strati != null) {
                         if (bkCur != null) bkStale = true                   // si sta disegnando: si aggiorna a tratto finito
                         else if (bkStrokesSnapshot() != st) bkPrevAgain = true
-                        else bkShowLayers(strati, ori)
+                        else { bkLights = if (lightsMode) job.lastCircles else null; bkShowLayers(strati, ori) }
                     }
                 }
                 if (bkPrevAgain) { bkPrevAgain = false; bkRequestPreview() }
@@ -2821,7 +2846,7 @@ class MainActivity : Activity() {
         bkSavedSig = null
         runOnUiThread {
             ui.removeCallbacks(bkSpinShow); if (::bkSpin.isInitialized) bkSpin.visibility = View.GONE
-            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L; bkRingToastN = -2
+            bkPrevBmp = null; bkOrigView = false; bkLastTapT = 0L; bkRingToastN = -2; bkLightMode = false; bkLights = null
             val j = bkJob
             bkJob = null
             if (j != null) bkExec.execute { j.release() }
