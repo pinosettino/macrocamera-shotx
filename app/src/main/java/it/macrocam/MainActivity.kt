@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 64 · filtro bokeh: dischi dal secondo scatto"
+private const val BUILD_TAG = "build 65 · filtro bokeh: SMART in diretta, progetti"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -680,6 +680,14 @@ class MainActivity : Activity() {
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private var bkContour = false
+    private var bkSmartTolF = 0.38f; private var bkSmartBandF = 0.2f      // cursori SMART (0..1)
+    private fun bkSmartTol() = 8f + 52f * bkSmartTolF                   // distanza di colore (Lab, scala 8 bit)
+    private fun bkSmartBandDp() = 4f + 60f * bkSmartBandF               // fascia d'azione sullo schermo, in dp: non cambia con lo zoom
+    private lateinit var bkSmartBox: LinearLayout
+    private var bkSmartBase: Bitmap? = null
+    private var bkSmartBusy = false; private var bkSmartAgain = false
+    private val bkLiveExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var bkPending: org.json.JSONObject? = null                 // impostazioni di un progetto in apertura
     private var bkSmart = false                       // pennello intelligente: si ferma sui contorni netti
     private lateinit var bkSmartBtn: TextView
     private var bkSavedSig: Int? = null              // stato dei ritocchi all'ultimo salvataggio (null = mai salvato)
@@ -1045,6 +1053,12 @@ class MainActivity : Activity() {
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
+        bkSmartBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        bkSmartBox.addView(BokehSlider(this, "T").apply { f = 0.38f; onChange = { v -> bkSmartTolF = v } }, LinearLayout.LayoutParams(MP, dp(52)))
+        bkSmartBox.addView(BokehSlider(this, "F").apply { f = 0.2f; onChange = { v -> bkSmartBandF = v } }, LinearLayout.LayoutParams(MP, dp(52)))
+        stage.addView(bkSmartBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
+            leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
+        })
         fun edBtn(t: String) = TextView(this).apply {
             text = t; setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             maxLines = 1; setPadding(dp(4), dp(2), dp(4), dp(2))
@@ -1125,7 +1139,8 @@ class MainActivity : Activity() {
         val colA = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val colB = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (b in listOf(maniglia) + bkModeBtns + origBtn) colA.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
-        for (b in listOf(bkRingBtn, bkRefineBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
+        val prjBtn = edBtn("PRJ").apply { textSize = 13f; setOnClickListener { bkSaveProject() } }
+        for (b in listOf(bkRingBtn, bkRefineBtn, prjBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         bkPeekBtn.addView(colA); bkPeekBtn.addView(colB, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(4) })
         bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         stage.addView(bkSpin, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
@@ -1191,6 +1206,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(Color.WHITE) }
             setPadding(dp(2), dp(2), dp(2), dp(2))
             setOnClickListener { lastUri?.let { u -> openPhoto(u) } }
+            setOnLongClickListener { bkProjectPicker() }
         }
         frame.addView(thumbV, FrameLayout.LayoutParams(MP, MP))
         pile.addView(frame, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.TOP or Gravity.END))
@@ -2378,6 +2394,7 @@ class MainActivity : Activity() {
                 bkSliderM.f = 0f
                 bkEdge = 0.0
                 bkClearEdits()
+                bkApplyPending()
                 bkMsgV.visibility = View.GONE
                 bkApplyEditUi()
                 toast(job.diag)
@@ -2430,12 +2447,15 @@ class MainActivity : Activity() {
      * Raggio del pennello come frazione del lato lungo dell'immagine. Sullo schermo la misura è fissa: ingrandendo
      * l'immagine lo stesso pennello copre meno immagine, e si lavora sui dettagli più fini.
      */
-    private fun bkBrushFrac(): Float {
+    private fun bkBrushFrac(): Float = bkFracFromDp(when (bkBrushSize) { 0 -> 4f; 1 -> 10f; else -> 26f })
+
+    /** Misura sullo schermo (dp) -> frazione del lato lungo dell'immagine, tenendo conto dello zoom di quel momento. */
+    private fun bkFracFromDp(dp: Float): Float {
         val d = bkView.drawable ?: return 0.01f
         val m = FloatArray(9); bkView.imageMatrix.getValues(m)
         val lungo = max(d.intrinsicWidth, d.intrinsicHeight) * m[Matrix.MSCALE_X]
         if (lungo <= 0f) return 0.01f
-        return ((when (bkBrushSize) { 0 -> dpf(4); 1 -> dpf(10); else -> dpf(26) }) / lungo).coerceIn(0.0004f, 0.2f)
+        return (dpf(dp) / lungo).coerceIn(0.0004f, 0.2f)
     }
 
     /**
@@ -2456,6 +2476,7 @@ class MainActivity : Activity() {
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
+        bkSmartBox.visibility = if (bkSmart && bkEraserMode != 0 && !bkLightMode) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings) View.VISIBLE else View.GONE
         bkPeekLook()
         bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
@@ -2526,6 +2547,86 @@ class MainActivity : Activity() {
     }
 
 
+    // ---- progetti: due foto, ritocchi e impostazioni in un file, per riprendere il lavoro più tardi ----
+    private fun bkProjectDir(): java.io.File = java.io.File(getExternalFilesDir(null), "progetti").also { it.mkdirs() }
+
+    private fun bkSaveProject() {
+        if (bkStage != 4) return
+        val f = bkFocusBytes; val g = bkBgBytes
+        if (f == null || g == null) { toast("Progetto non salvabile"); return }
+        val meta = org.json.JSONObject().apply {
+            put("v", 1); put("ori", bkFocusOri); put("tau", bkTau); put("b", bkB); put("edge", bkEdge); put("mode", bkMode)
+            put("rings", bkRings); put("refine", bkRefine); put("ringTol", bkRingTol.toDouble())
+            put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
+            put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
+        }
+        toast("Salvo il progetto…")
+        Thread {
+            try {
+                val name = "bokeh_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date()) + ".bkp"
+                java.util.zip.ZipOutputStream(java.io.File(bkProjectDir(), name).outputStream().buffered()).use { z ->
+                    z.putNextEntry(java.util.zip.ZipEntry("meta.json")); z.write(meta.toString().toByteArray()); z.closeEntry()
+                    z.putNextEntry(java.util.zip.ZipEntry("focus.jpg")); z.write(f); z.closeEntry()
+                    z.putNextEntry(java.util.zip.ZipEntry("bg.jpg")); z.write(g); z.closeEntry()
+                }
+                ui.post { toast("Progetto salvato: $name") }
+            } catch (e: Exception) { ui.post { toast("Progetto non salvato: ${e.message}") } }
+        }.start()
+    }
+
+    /** Elenco dei progetti (pressione lunga sulla miniatura, nella schermata della fotocamera). */
+    private fun bkProjectPicker(): Boolean {
+        if (bkStage != 0 || busy) { toast("Chiudi prima il ritocco in corso"); return true }
+        val files = bkProjectDir().listFiles { f -> f.name.endsWith(".bkp") }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        if (files.isEmpty()) { toast("Nessun progetto salvato"); return true }
+        val names = files.map { it.name.removePrefix("bokeh_").removeSuffix(".bkp") }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle("Apri progetto")
+            .setItems(names) { _, i -> bkLoadProject(files[i]) }.setNegativeButton("Annulla", null).show()
+        return true
+    }
+
+    private fun bkLoadProject(file: java.io.File) {
+        busy = true
+        toast("Apro il progetto…")
+        Thread {
+            try {
+                var meta: org.json.JSONObject? = null; var fb: ByteArray? = null; var gb: ByteArray? = null
+                java.util.zip.ZipInputStream(file.inputStream().buffered()).use { z ->
+                    var e = z.nextEntry
+                    while (e != null) {
+                        when (e.name) { "meta.json" -> meta = org.json.JSONObject(String(z.readBytes())); "focus.jpg" -> fb = z.readBytes(); "bg.jpg" -> gb = z.readBytes() }
+                        e = z.nextEntry
+                    }
+                }
+                val m = meta; val f = fb; val g = gb
+                if (m == null || f == null || g == null) throw Exception("file incompleto")
+                ui.post {
+                    bkFocusBytes = f; bkBgBytes = g; bkFocusOri = m.optInt("ori", 0); bkPending = m
+                    bkHaveRes = false; bkGen++; bkStage = 2; bkPrepare()
+                }
+            } catch (e: Exception) { ui.post { busy = false; toast("Progetto non aperto: ${e.message}") } }
+        }.start()
+    }
+
+    /** Dopo l'elaborazione, rimette impostazioni e ritocchi del progetto aperto. */
+    private fun bkApplyPending() {
+        val p = bkPending ?: return
+        bkPending = null
+        try {
+            bkTau = p.optDouble("tau", bkTau)
+            bkB = p.optDouble("b", bkB); bkSliderB.f = bkB.toFloat()
+            bkEdge = p.optDouble("edge", 0.0); bkSliderM.f = bkEdge.toFloat()
+            bkMode = p.optInt("mode", 0); bkRings = p.optBoolean("rings", false); bkRefine = p.optBoolean("refine", false)
+            bkRingTol = p.optDouble("ringTol", 0.3).toFloat(); bkSliderR.f = bkRingTol
+            bkSmartTolF = p.optDouble("smartTol", 0.38).toFloat(); bkSmartBandF = p.optDouble("smartBand", 0.2).toFloat()
+            val arr = p.optJSONArray("strokes")
+            for (i in 0 until (arr?.length() ?: 0)) {
+                val a = arr!!.getJSONArray(i)
+                bkStrokes.add(FloatArray(a.length()) { a.getDouble(it).toFloat() })
+            }
+        } catch (e: Exception) { toast("Progetto: alcune impostazioni non lette") }
+    }
+
     /** Doppio tap: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
     private fun bkDoubleTap(x: Float, y: Float) {
         if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
@@ -2563,7 +2664,8 @@ class MainActivity : Activity() {
             cur = ArrayList()
             if (bkLightMode) cur.add(if (bkEraserMode == 2) 411f else 410f)      // luci: + ne aggiunge una, − toglie quelle sotto il pennello
             else cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1 + (if (bkSmart) 20 else 0))).toFloat())
-            cur.add(bkBrushFrac())
+            if (bkSmart && !bkLightMode) { cur.add(bkFracFromDp(bkSmartBandDp())); cur.add(bkSmartTol()) }   // fascia e tolleranza di questo tratto
+            else cur.add(bkBrushFrac())
             bkCur = cur
         }
         val n = cur.size
@@ -2575,7 +2677,9 @@ class MainActivity : Activity() {
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         val smart = Math.abs(c[0]) > 20f
-        if (c.size >= 4) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
+        val hdr = if (Math.abs(c[0]) in 21f..25f) 3 else 2
+        bkSmartBase = null
+        if (c.size >= hdr + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
         bkLast = null
         bkPeekLook()
@@ -2585,6 +2689,10 @@ class MainActivity : Activity() {
     /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
     private fun bkLiveDraw(p: FloatArray) {
         if (bkLightMode) return                       // sulle luci si vede il risultato a dito alzato
+        if (bkSmart) {                                // SMART: si vede subito il tratto agganciato ai contorni
+            if (bkSmartBase == null) bkSmartBase = bkLive?.get(2)?.copy(Bitmap.Config.ARGB_8888, true)
+            bkSmartLive(); return
+        }
         val l = bkLive ?: return
         val up = l[2] ?: return
         val x = p[0] * up.width; val y = p[1] * up.height
@@ -2604,6 +2712,44 @@ class MainActivity : Activity() {
         bkLast = floatArrayOf(x, y)
         bkCompose(box)
         bkView.invalidate()
+    }
+
+    /** Calcolo in diretta del tratto SMART (su un altro thread, a richieste coalescenti) e sua applicazione alla maschera a video. */
+    private fun bkSmartLive() {
+        val job = bkJob ?: return
+        val cur = bkCur ?: return
+        if (bkSmartBusy) { bkSmartAgain = true; return }
+        bkSmartBusy = true
+        val st = cur.toFloatArray()
+        bkLiveExec.execute {
+            val patch = try { job.smartPreview(st) } catch (t: Throwable) { null }
+            ui.post {
+                bkSmartBusy = false
+                bkSmartApply(patch)
+                if (bkSmartAgain) { bkSmartAgain = false; bkSmartLive() }
+            }
+        }
+    }
+
+    private fun bkSmartApply(patch: SmartPatch?) {
+        if (patch == null || bkCur == null) return
+        val l = bkLive ?: return
+        val up = l[2] ?: return
+        val base = bkSmartBase ?: return
+        val cv = Canvas(up)
+        cv.drawBitmap(base, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) })       // torna alla maschera di inizio tratto
+        val px = IntArray(patch.w * patch.h) { ((patch.alpha[it].toInt() and 0xFF) shl 24) or 0x00FFFFFF }
+        val pb = Bitmap.createBitmap(patch.w, patch.h, Bitmap.Config.ARGB_8888)
+        pb.setPixels(px, 0, patch.w, 0, 0, patch.w, patch.h)
+        val x = patch.x.toFloat(); val y = patch.y.toFloat()
+        if (bkEraserMode == 2) {
+            cv.saveLayer(RectF(x, y, x + patch.w, y + patch.h), null)
+            cv.drawBitmap(pb, x, y, null)
+            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }) }     // mai fuori dal livello inferiore
+            cv.restore()
+        } else cv.drawBitmap(pb, x, y, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) })
+        pb.recycle()
+        bkCompose(null); bkView.invalidate()
     }
 
     /** Foto + velature, solo nel rettangolo cambiato (coordinate del sensore, ruotate da bkRot). */

@@ -380,6 +380,8 @@ private fun convertSrgb(x: Mat, toLinear: Boolean) {
     }
 }
 
+class SmartPatch(val x: Int, val y: Int, val w: Int, val h: Int, val alpha: ByteArray)
+
 private class LvCache {
     var masks: List<Mat>? = null
     var tau = Double.NaN
@@ -891,9 +893,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
         val ac = abs(code); val smart = ac in 21..25            // 21..25 = pennello intelligente
         val k = (if (smart) ac - 20 else ac) - 1
-        if (k !in 0..4 || st.size < 4) return
+        if (k !in 0..4 || st.size < (if (smart) 5 else 4)) return
         val im = imgWork
-        fun pennello(d: Mat, v: Double) { if (smart && im != null) stampSmart(d, im, st, 2, st[1], sg, v) else stamp(d, st, 2, st[1], sg, v) }
+        fun pennello(d: Mat, v: Double) { if (smart && im != null) stampSmart(d, im, st, 3, st[1], sg, v, st[2].toDouble()) else stamp(d, st, 2, st[1], sg, v) }     // SMART: [codice, fascia, tolleranza, punti...]
         if (code > 0) {
             pennello(m[k], 1.0)
             if (k > 0) Core.min(m[k], m[k - 1], m[k])       // mai oltre il livello inferiore
@@ -922,7 +924,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
      * Pennello intelligente: dentro il disco del pennello prende solo i pixel simili al colore sotto il dito
      * (distanza Lab) e collegati al punto toccato, così il tratto si ferma sui contorni netti.
      */
-    private fun stampSmart(dst: Mat, img: Mat, st: FloatArray, first: Int, radFrac: Float, sg: Double, value: Double) {
+    private fun stampSmart(dst: Mat, img: Mat, st: FloatArray, first: Int, radFrac: Float, sg: Double, value: Double, tol: Double = SNAP_TOL) {
         val wpx = dst.cols(); val hpx = dst.rows()
         if (img.cols() != wpx || img.rows() != hpx) { stamp(dst, st, first, radFrac, sg, value); return }
         val rad = max(2.0, radFrac.toDouble() * max(wpx, hpx))
@@ -954,14 +956,14 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 // se il dito passa su un'altra zona, il riferimento non la "impara" e quella zona non viene dipinta.
                 val nr = if (r0 == null) doubleArrayOf(mc[0], mc[1], mc[2]) else {
                     val d = Math.sqrt((mc[0] - r0[0]) * (mc[0] - r0[0]) + (mc[1] - r0[1]) * (mc[1] - r0[1]) + (mc[2] - r0[2]) * (mc[2] - r0[2]))
-                    if (d <= SNAP_TOL * 0.5) doubleArrayOf(0.9 * r0[0] + 0.1 * mc[0], 0.9 * r0[1] + 0.1 * mc[1], 0.9 * r0[2] + 0.1 * mc[2]) else r0
+                    if (d <= tol * 0.5) doubleArrayOf(0.9 * r0[0] + 0.1 * mc[0], 0.9 * r0[1] + 0.1 * mc[1], 0.9 * r0[2] + 0.1 * mc[2]) else r0
                 }
                 ref = nr
                 val diff = mat(); Core.absdiff(track(lab.submat(win)), Scalar(nr[0], nr[1], nr[2]), diff)
                 val sq = mat(); Core.multiply(diff, diff, sq)
                 val ch = ArrayList<Mat>(); Core.split(sq, ch); ch.forEach { track(it) }
                 val d2 = mat(); Core.add(ch[0], ch[1], d2); Core.add(d2, ch[2], d2)
-                val ok = mat(); Core.compare(d2, Scalar(SNAP_TOL * SNAP_TOL), ok, Core.CMP_LE)
+                val ok = mat(); Core.compare(d2, Scalar(tol * tol), ok, Core.CMP_LE)
                 val disc = track(Mat.zeros(win.height, win.width, CvType.CV_8U))
                 Imgproc.circle(disc, Point(cx - wx0, cy - wy0), rad.roundToInt(), Scalar(255.0), -1)
                 val sel = mat(); Core.bitwise_and(ok, disc, sel)
@@ -989,6 +991,32 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             Core.multiply(sub, inv, sub)
             if (value > 0.0) { val v = mat(); sm.convertTo(v, CvType.CV_32F, value, 0.0); Core.add(sub, v, sub) }
         }
+    }
+
+    /** Anteprima in diretta del tratto SMART in corso: stessa funzione del risultato finale, su una maschera vuota. */
+    fun smartPreview(st: FloatArray): SmartPatch? {
+        val im = imgWork ?: return null
+        if (st.size < 5) return null
+        val wpx = im.cols(); val hpx = im.rows()
+        val d = Mat.zeros(hpx, wpx, CvType.CV_32F)
+        try {
+            stampSmart(d, im, st, 3, st[1], 1.0, 1.0, st[2].toDouble())
+            val rad = max(2.0, st[1].toDouble() * max(wpx, hpx))
+            var x0 = Double.MAX_VALUE; var y0 = Double.MAX_VALUE; var x1 = -Double.MAX_VALUE; var y1 = -Double.MAX_VALUE
+            var i = 3
+            while (i + 1 < st.size) {
+                val px = st[i] * wpx.toDouble(); val py = st[i + 1] * hpx.toDouble()
+                x0 = minOf(x0, px); x1 = maxOf(x1, px); y0 = minOf(y0, py); y1 = maxOf(y1, py); i += 2
+            }
+            val rx0 = max(0, (x0 - rad).toInt() - 4); val ry0 = max(0, (y0 - rad).toInt() - 4)
+            val rx1 = minOf(wpx, (x1 + rad).toInt() + 5); val ry1 = minOf(hpx, (y1 + rad).toInt() + 5)
+            if (rx1 - rx0 < 2 || ry1 - ry0 < 2) return null
+            val sub = d.submat(Rect(rx0, ry0, rx1 - rx0, ry1 - ry0))
+            val u8 = Mat(); sub.convertTo(u8, CvType.CV_8U, 255.0, 0.0)
+            val bytes = ByteArray(u8.total().toInt()); u8.get(0, 0, bytes)
+            u8.release(); sub.release()
+            return SmartPatch(rx0, ry0, rx1 - rx0, ry1 - ry0, bytes)
+        } finally { d.release() }
     }
 
     /** Dipinge un tratto su dst portandolo verso 'value'. I punti partono da st[first]; sg sfuma il bordo. */
