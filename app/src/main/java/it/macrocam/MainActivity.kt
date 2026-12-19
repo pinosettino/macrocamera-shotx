@@ -658,9 +658,6 @@ class MainActivity : Activity() {
     private var bkB = 0.0
     private var bkEdge = 0.0                          // M0: sfumatura del contorno del soggetto (maschera 0)
     private var bkEdgeN = 0.0                         // Mn: sfumatura dei confini tra livelli di sfocatura (maschere 1..4)
-    private var bkBucket = false                      // SECCHIELLO attivo: un tocco riempie la zona sotto il dito
-    private lateinit var bkBucketBtn: TextView
-    private lateinit var bkFillBtn: TextView
     private lateinit var bkSliderMn: BokehSlider
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge maschera), 3 = livello di sfocatura
     private var bkBrushSize = 1                       // 0 = S, 1 = M, 2 = L
@@ -680,7 +677,7 @@ class MainActivity : Activity() {
     private var bkMoved = false                       // il dito si è mosso abbastanza da disegnare
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
-    private var bkPair = 0                            // coppia di livelli in lavorazione: 0 = 0–1 ... 4 = 4–5
+    private var bkPair = 2                            // coppia di livelli in lavorazione: 0 = −2/−1, 1 = −1/0, 2 = 0/1, 3 = 1/2, 4 = 2/3
     private var bkGreen = false
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
@@ -1085,8 +1082,6 @@ class MainActivity : Activity() {
         bkContourBtn = edBtn("CONTORNO").apply {
             setOnClickListener { bkContour = !bkContour; bkClosePreview(); bkCompose(null); bkView.invalidate(); bkApplyEditUi() }
         }
-        bkBucketBtn = edBtn("SECCHIELLO").apply { textSize = 12f; setOnClickListener { bkSetBucket(!bkBucket) } }
-        bkFillBtn = edBtn("RIEMPI").apply { textSize = 12f; setOnClickListener { bkFillAll() } }
         val undoBtn = edBtn("←").apply {
             textSize = 20f
             setOnClickListener { bkStep(bkStrokes, bkRedo) }
@@ -1096,10 +1091,11 @@ class MainActivity : Activity() {
         // due righe: in alto le coppie di livelli, sotto gli strumenti
         bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkPairBtns.clear()
-        for (i in 0..4) bkPairBtns.add(edBtn("$i–${i + 1}").apply {
-            textSize = 13f; setOnClickListener { bkPair = i; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
+        val pairLabels = arrayOf("−2/−1", "−1/0", "0/1", "1/2", "2/3")      // da davanti (−2) a dietro (3)
+        for (i in 0..4) bkPairBtns.add(edBtn(pairLabels[i]).apply {
+            textSize = 11f; setOnClickListener { bkPair = i; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
         })
-        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn + bkLightBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn), listOf(bkBucketBtn, bkFillBtn))) {
+        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn + bkLightBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2408,7 +2404,7 @@ class MainActivity : Activity() {
     }
 
     // ---- ritocco a mano della maschera: gomma meno (cancella) e gomma più (aggiunge), con zoom a pizzico ----
-    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 0; bkOpen = 0; bkMode = 0; bkBucket = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
+    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 2; bkOpen = 0; bkMode = 0; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
 
     private fun bkStrokesSnapshot(): List<FloatArray> {
         val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
@@ -2479,11 +2475,10 @@ class MainActivity : Activity() {
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
-        look(bkBucketBtn, bkBucket, 0xE6EF6C00.toInt())
         bkSmartBox.visibility = if (bkSmart && bkEraserMode != 0 && !bkLightMode) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings) View.VISIBLE else View.GONE
         bkPeekLook()
-        bkTopArea.minimumHeight = if (on) dp(154) else 0              // spazio sufficiente per le tre righe di pulsanti
+        bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
         bkSizeLook()
         if (!on) { bkZoom = 1f; bkTx = 0f; bkTy = 0f }
         bkApplyMatrix()
@@ -2530,27 +2525,8 @@ class MainActivity : Activity() {
     private fun bkSetEraser(mode: Int) {
         if (bkStage != 4) return
         bkClosePreview()
-        bkBucket = false
         bkEraserMode = if (bkEraserMode == mode) 0 else mode
                 bkApplyEditUi()
-    }
-    /** SECCHIELLO: finché è attivo, un tocco riempie la zona collegata del livello inferiore sotto il dito (le gomme si spengono). */
-    private fun bkSetBucket(on: Boolean) {
-        if (bkStage != 4) return
-        bkClosePreview()
-        bkBucket = on
-        if (on) bkEraserMode = 0
-        bkApplyEditUi()
-    }
-
-    /** RIEMPI: l'intera area del livello inferiore passa al livello superiore della coppia scelta. */
-    private fun bkFillAll() {
-        if (bkStage != 4) return
-        if (bkOpen != 0 || bkLightMode) { toast("Chiudi l'anteprima 1/2 e la modalità LUCI per usare RIEMPI"); return }
-        if (bkPair == 0) { toast("RIEMPI vale dalla coppia 1–2 in su"); return }
-        bkStrokes.add(floatArrayOf(101f + bkPair)); bkRedo.clear()
-        bkPeekLook()
-        bkRequestPreview()
     }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushSize = (bkBrushSize + 1) % 3; bkApplyEditUi() }
     /** Avanti/indietro: sposta un ritocco da una pila all'altra e mostra la coppia a cui appartiene. */
@@ -2562,7 +2538,7 @@ class MainActivity : Activity() {
         if (code in 410..411) bkLightMode = true
         else {
             bkLightMode = false
-            bkPair = if (code == 200) 0 else if (code in 300..304) code - 300 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
+            bkPair = if (code == 200) 2 else if (code in 300..304) code - 300 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
         }
         bkApplyEditUi()
         bkRequestPreview()
@@ -2577,7 +2553,7 @@ class MainActivity : Activity() {
         val f = bkFocusBytes; val g = bkBgBytes
         if (f == null || g == null) { toast("Progetto non salvabile"); return }
         val meta = org.json.JSONObject().apply {
-            put("v", 1); put("ori", bkFocusOri); put("tau", bkTau); put("b", bkB); put("edge", bkEdge); put("edgeN", bkEdgeN); put("mode", bkMode)
+            put("v", 2); put("ori", bkFocusOri); put("tau", bkTau); put("b", bkB); put("edge", bkEdge); put("edgeN", bkEdgeN); put("mode", bkMode)
             put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
             put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
@@ -2630,6 +2606,23 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    /** Ritocco di un progetto con 5 livelli dietro -> nuovo ordine delle coppie (null se riguardava livelli che non esistono più). */
+    private fun bkRemapOldStroke(st: FloatArray): FloatArray? {
+        val code = st[0].toInt()
+        if (code == 200 || code in 410..411) return st
+        if (code in 300..304) {
+            val np = code - 300 + 2
+            if (np > 4) return null
+            return st.clone().also { it[0] = (300 + np).toFloat() }
+        }
+        if (code > 100) return null                            // vecchio RIEMPI globale
+        val a = Math.abs(code); val smart = a in 21..25
+        val np = (if (smart) a - 20 else a) - 1 + 2
+        if (np > 4) return null
+        val nc = (if (code < 0) -1 else 1) * (np + 1 + (if (smart) 20 else 0))
+        return st.clone().also { it[0] = nc.toFloat() }
+    }
+
     /** Dopo l'elaborazione, rimette impostazioni e ritocchi del progetto aperto. */
     private fun bkApplyPending() {
         val p = bkPending ?: return
@@ -2643,14 +2636,20 @@ class MainActivity : Activity() {
             bkRingTol = p.optDouble("ringTol", 0.3).toFloat(); bkSliderR.f = bkRingTol
             bkSmartTolF = p.optDouble("smartTol", 0.38).toFloat(); bkSmartBandF = p.optDouble("smartBand", 0.2).toFloat()
             val arr = p.optJSONArray("strokes")
+            val vecchio = p.optInt("v", 1) < 2                  // prima c'erano 5 livelli dietro: le coppie 0–1, 1–2, 2–3 diventano 0/1, 1/2, 2/3
+            var scartati = 0
             for (i in 0 until (arr?.length() ?: 0)) {
                 val a = arr!!.getJSONArray(i)
-                bkStrokes.add(FloatArray(a.length()) { a.getDouble(it).toFloat() })
+                val st = FloatArray(a.length()) { a.getDouble(it).toFloat() }
+                if (!vecchio) { bkStrokes.add(st); continue }
+                val r = bkRemapOldStroke(st)
+                if (r == null) scartati++ else bkStrokes.add(r)
             }
+            if (scartati > 0) toast("Progetto di versione precedente: $scartati ritocchi dei livelli 4–5 non sono più validi")
         } catch (e: Exception) { toast("Progetto: alcune impostazioni non lette") }
     }
 
-    /** Doppio tap: come il secchiello, ma senza dover attivare lo strumento. */
+    /** Doppio tap: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
     private fun bkDoubleTap(x: Float, y: Float) {
         if (bkStage != 4) return
         if (bkOpen != 0 || bkLightMode) { toast("Il riempimento funziona nella vista delle maschere (chiudi anteprima 1/2 e LUCI)"); return }
@@ -2659,10 +2658,9 @@ class MainActivity : Activity() {
         bkFillAt(x, y)
     }
 
-    /** Secchiello: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
     private fun bkFillAt(x: Float, y: Float) {
         if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
-        if (bkPair == 0) { toast("Il secchiello riempie dalla coppia 1–2 in su: scegline una"); bkRequestPreview(); return }
+        if (bkPair == 2) { toast("La coppia 0/1 non si riempie col doppio tap"); bkRequestPreview(); return }
         val p = bkViewToMask(x, y) ?: run { toast("Tocco fuori dall'immagine"); return }
         bkStrokes.add(floatArrayOf(300f + bkPair, p[0], p[1])); bkRedo.clear()
         bkPeekLook()
@@ -2713,7 +2711,7 @@ class MainActivity : Activity() {
         bkCur = null
         bkLast = null
         bkPeekLook()
-        if (bkStale || smart) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
+        if (bkStale || smart || bkLightMode) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
     }
 
     /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
@@ -2887,12 +2885,6 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_UP -> {
                 val now = android.os.SystemClock.uptimeMillis()
-                if (bkBucket && bkEraserMode == 0 && !bkMulti && now - bkDownT < 300 &&
-                    Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) < dpf(10)) {
-                    bkLastTapT = 0L
-                    bkFillAt(bkDownX, bkDownY)                                 // SECCHIELLO attivo: basta un tocco
-                    return true
-                }
                 if (!bkMulti && !bkMoved && now - bkDownT < 300) {          // un tocco breve: forse è la prima metà di un doppio tap
                     // l'intervallo si misura tra i due appoggi (non tra le due levate): il doppio tap non deve essere velocissimo
                     if (bkLastTapT != 0L && bkDownT - bkLastTapT < 450 && Math.hypot((bkDownX - bkLastTapX).toDouble(), (bkDownY - bkLastTapY).toDouble()) < dpf(40)) {
