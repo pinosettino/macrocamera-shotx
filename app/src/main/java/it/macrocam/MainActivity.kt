@@ -330,7 +330,7 @@ class BokehSlider(c: Context, private val letter: String, private val mirrored: 
         p.style = Paint.Style.FILL
         p.textAlign = Paint.Align.CENTER
         p.typeface = Typeface.DEFAULT_BOLD
-        p.textSize = 20 * d
+        p.textSize = (if (letter.length > 1) 15 else 20) * d
         cv.drawText(letter, x, cy - (p.ascent() + p.descent()) / 2f, p)
     }
 
@@ -656,7 +656,12 @@ class MainActivity : Activity() {
     private var bkJob: BokehJob? = null
     private var bkTau = 2.0
     private var bkB = 0.0
-    private var bkEdge = 0.0
+    private var bkEdge = 0.0                          // M0: sfumatura del contorno del soggetto (maschera 0)
+    private var bkEdgeN = 0.0                         // Mn: sfumatura dei confini tra livelli di sfocatura (maschere 1..4)
+    private var bkBucket = false                      // SECCHIELLO attivo: un tocco riempie la zona sotto il dito
+    private lateinit var bkBucketBtn: TextView
+    private lateinit var bkFillBtn: TextView
+    private lateinit var bkSliderMn: BokehSlider
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge maschera), 3 = livello di sfocatura
     private var bkBrushSize = 1                       // 0 = S, 1 = M, 2 = L
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
@@ -691,8 +696,6 @@ class MainActivity : Activity() {
     private var bkSmart = false                       // pennello intelligente: si ferma sui contorni netti
     private lateinit var bkSmartBtn: TextView
     private var bkSavedSig: Int? = null              // stato dei ritocchi all'ultimo salvataggio (null = mai salvato)
-    private var bkRefine = false                      // rifinitura dei bordi a piena risoluzione, solo nel file salvato
-    private lateinit var bkRefineBtn: TextView
     private var bkRings = false                       // anelli dei punti luce (visibili in anteprima e nel salvataggio)
     private lateinit var bkRingBtn: TextView
     private lateinit var bkContourBtn: TextView
@@ -1044,9 +1047,11 @@ class MainActivity : Activity() {
         }
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
         bkSliderB = BokehSlider(this, "B").apply { f = 0.6f; onChange = { v -> bkB = v.toDouble(); bkRefreshSoon() } }        // B si vede solo con i pulsanti 1 e 2
-        bkSliderM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkClosePreview(); bkRequestPreview() } }
+        bkSliderM = BokehSlider(this, "M0").apply { f = 0f; onChange = { v -> bkEdge = v.toDouble(); bkRefreshSoon() } }      // contorno del soggetto
+        bkSliderMn = BokehSlider(this, "Mn").apply { f = 0f; onChange = { v -> bkEdgeN = v.toDouble(); bkRefreshSoon() } }  // confini tra livelli sfocati
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkBox.addView(bkSliderM, LinearLayout.LayoutParams(MP, dp(52)))
+        bkBox.addView(bkSliderMn, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
         bkSliderR = BokehSlider(this, "R").apply { f = 0.3f; onChange = { v -> bkRingTol = v; bkRefreshSoon() }; visibility = View.GONE }
         bkBox.addView(bkSliderR, LinearLayout.LayoutParams(MP, dp(52)))
@@ -1080,6 +1085,8 @@ class MainActivity : Activity() {
         bkContourBtn = edBtn("CONTORNO").apply {
             setOnClickListener { bkContour = !bkContour; bkClosePreview(); bkCompose(null); bkView.invalidate(); bkApplyEditUi() }
         }
+        bkBucketBtn = edBtn("SECCHIELLO").apply { textSize = 12f; setOnClickListener { bkSetBucket(!bkBucket) } }
+        bkFillBtn = edBtn("RIEMPI").apply { textSize = 12f; setOnClickListener { bkFillAll() } }
         val undoBtn = edBtn("←").apply {
             textSize = 20f
             setOnClickListener { bkStep(bkStrokes, bkRedo) }
@@ -1092,7 +1099,7 @@ class MainActivity : Activity() {
         for (i in 0..4) bkPairBtns.add(edBtn("$i–${i + 1}").apply {
             textSize = 13f; setOnClickListener { bkPair = i; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
         })
-        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn + bkLightBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(bkPairBtns + bkContourBtn + bkSmartBtn + bkLightBtn, listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn), listOf(bkBucketBtn, bkFillBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -1122,10 +1129,6 @@ class MainActivity : Activity() {
             textSize = 20f
             setOnClickListener { bkRings = !bkRings; bkPeekLook(); bkApplyEditUi(); if (bkOpen != 0) bkRequestPreview() }
         }
-        bkRefineBtn = edBtn("RIF").apply {
-            textSize = 13f
-            setOnClickListener { bkRefine = !bkRefine; bkPeekLook(); toast(if (bkRefine) "Rifinitura bordi al salvataggio: attiva" else "Rifinitura bordi al salvataggio: spenta") }
-        }
         val origBtn = edBtn("ORIG").apply {
             textSize = 11f
             setOnTouchListener { _, e ->
@@ -1140,7 +1143,7 @@ class MainActivity : Activity() {
         val colB = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (b in listOf(maniglia) + bkModeBtns + origBtn) colA.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         val prjBtn = edBtn("PRJ").apply { textSize = 13f; setOnClickListener { bkSaveProject() } }
-        for (b in listOf(bkRingBtn, bkRefineBtn, prjBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
+        for (b in listOf(bkRingBtn, prjBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         bkPeekBtn.addView(colA); bkPeekBtn.addView(colB, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(4) })
         bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         stage.addView(bkSpin, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
@@ -2297,7 +2300,7 @@ class MainActivity : Activity() {
         bkBgBytes = null
         bkTau = 2.0
         bkB = 0.0
-        bkEdge = 0.0
+        bkEdge = 0.0; bkEdgeN = 0.0
         bkClearEdits()
         bkGen++
         bkMsg("Bokeh: primo scatto…")
@@ -2391,8 +2394,8 @@ class MainActivity : Activity() {
                 bkSliderB.f = 0.6f
                 bkSliderR.f = 0.3f; bkRingTol = 0.3f
                 bkB = 0.6
-                bkSliderM.f = 0f
-                bkEdge = 0.0
+                bkSliderM.f = 0f; bkSliderMn.f = 0f
+                bkEdge = 0.0; bkEdgeN = 0.0
                 bkClearEdits()
                 bkApplyPending()
                 bkMsgV.visibility = View.GONE
@@ -2405,7 +2408,7 @@ class MainActivity : Activity() {
     }
 
     // ---- ritocco a mano della maschera: gomma meno (cancella) e gomma più (aggiunge), con zoom a pizzico ----
-    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 0; bkOpen = 0; bkMode = 0; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
+    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 0; bkOpen = 0; bkMode = 0; bkBucket = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
 
     private fun bkStrokesSnapshot(): List<FloatArray> {
         val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
@@ -2476,10 +2479,11 @@ class MainActivity : Activity() {
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
+        look(bkBucketBtn, bkBucket, 0xE6EF6C00.toInt())
         bkSmartBox.visibility = if (bkSmart && bkEraserMode != 0 && !bkLightMode) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings) View.VISIBLE else View.GONE
         bkPeekLook()
-        bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
+        bkTopArea.minimumHeight = if (on) dp(154) else 0              // spazio sufficiente per le tre righe di pulsanti
         bkSizeLook()
         if (!on) { bkZoom = 1f; bkTx = 0f; bkTy = 0f }
         bkApplyMatrix()
@@ -2502,7 +2506,6 @@ class MainActivity : Activity() {
             (b.background as GradientDrawable).setColor(if (bkMode == n) 0xE6EF6C00.toInt() else 0xCC2C2C2E.toInt())
         }
         (bkRingBtn.background as GradientDrawable).setColor(if (bkRings) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
-        (bkRefineBtn.background as GradientDrawable).setColor(if (bkRefine) 0xE62E7D32.toInt() else 0xCC2C2C2E.toInt())
     }
 
     private fun bkTogglePreview(n: Int) {
@@ -2527,8 +2530,27 @@ class MainActivity : Activity() {
     private fun bkSetEraser(mode: Int) {
         if (bkStage != 4) return
         bkClosePreview()
+        bkBucket = false
         bkEraserMode = if (bkEraserMode == mode) 0 else mode
                 bkApplyEditUi()
+    }
+    /** SECCHIELLO: finché è attivo, un tocco riempie la zona collegata del livello inferiore sotto il dito (le gomme si spengono). */
+    private fun bkSetBucket(on: Boolean) {
+        if (bkStage != 4) return
+        bkClosePreview()
+        bkBucket = on
+        if (on) bkEraserMode = 0
+        bkApplyEditUi()
+    }
+
+    /** RIEMPI: l'intera area del livello inferiore passa al livello superiore della coppia scelta. */
+    private fun bkFillAll() {
+        if (bkStage != 4) return
+        if (bkOpen != 0 || bkLightMode) { toast("Chiudi l'anteprima 1/2 e la modalità LUCI per usare RIEMPI"); return }
+        if (bkPair == 0) { toast("RIEMPI vale dalla coppia 1–2 in su"); return }
+        bkStrokes.add(floatArrayOf(101f + bkPair)); bkRedo.clear()
+        bkPeekLook()
+        bkRequestPreview()
     }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushSize = (bkBrushSize + 1) % 3; bkApplyEditUi() }
     /** Avanti/indietro: sposta un ritocco da una pila all'altra e mostra la coppia a cui appartiene. */
@@ -2555,8 +2577,8 @@ class MainActivity : Activity() {
         val f = bkFocusBytes; val g = bkBgBytes
         if (f == null || g == null) { toast("Progetto non salvabile"); return }
         val meta = org.json.JSONObject().apply {
-            put("v", 1); put("ori", bkFocusOri); put("tau", bkTau); put("b", bkB); put("edge", bkEdge); put("mode", bkMode)
-            put("rings", bkRings); put("refine", bkRefine); put("ringTol", bkRingTol.toDouble())
+            put("v", 1); put("ori", bkFocusOri); put("tau", bkTau); put("b", bkB); put("edge", bkEdge); put("edgeN", bkEdgeN); put("mode", bkMode)
+            put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
             put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
         }
@@ -2616,7 +2638,8 @@ class MainActivity : Activity() {
             bkTau = p.optDouble("tau", bkTau)
             bkB = p.optDouble("b", bkB); bkSliderB.f = bkB.toFloat()
             bkEdge = p.optDouble("edge", 0.0); bkSliderM.f = bkEdge.toFloat()
-            bkMode = p.optInt("mode", 0); bkRings = p.optBoolean("rings", false); bkRefine = p.optBoolean("refine", false)
+            bkEdgeN = p.optDouble("edgeN", 0.0); bkSliderMn.f = bkEdgeN.toFloat()
+            bkMode = p.optInt("mode", 0); bkRings = p.optBoolean("rings", false)
             bkRingTol = p.optDouble("ringTol", 0.3).toFloat(); bkSliderR.f = bkRingTol
             bkSmartTolF = p.optDouble("smartTol", 0.38).toFloat(); bkSmartBandF = p.optDouble("smartBand", 0.2).toFloat()
             val arr = p.optJSONArray("strokes")
@@ -2627,13 +2650,20 @@ class MainActivity : Activity() {
         } catch (e: Exception) { toast("Progetto: alcune impostazioni non lette") }
     }
 
-    /** Doppio tap: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
+    /** Doppio tap: come il secchiello, ma senza dover attivare lo strumento. */
     private fun bkDoubleTap(x: Float, y: Float) {
-        if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
+        if (bkStage != 4) return
+        if (bkOpen != 0 || bkLightMode) { toast("Il riempimento funziona nella vista delle maschere (chiudi anteprima 1/2 e LUCI)"); return }
         if (bkTapStroke && bkStrokes.isNotEmpty() && bkStrokes[bkStrokes.size - 1].size <= 6) bkStrokes.removeAt(bkStrokes.size - 1)   // via il colpetto del primo tocco
         bkTapStroke = false
-        if (bkPair == 0) { toast("Il doppio tap riempie dalla coppia 1–2 in su"); bkRequestPreview(); return }
-        val p = bkViewToMask(x, y) ?: return
+        bkFillAt(x, y)
+    }
+
+    /** Secchiello: la zona collegata del livello inferiore sotto il dito passa al livello superiore della coppia. */
+    private fun bkFillAt(x: Float, y: Float) {
+        if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
+        if (bkPair == 0) { toast("Il secchiello riempie dalla coppia 1–2 in su: scegline una"); bkRequestPreview(); return }
+        val p = bkViewToMask(x, y) ?: run { toast("Tocco fuori dall'immagine"); return }
         bkStrokes.add(floatArrayOf(300f + bkPair, p[0], p[1])); bkRedo.clear()
         bkPeekLook()
         bkRequestPreview()
@@ -2857,13 +2887,20 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_UP -> {
                 val now = android.os.SystemClock.uptimeMillis()
+                if (bkBucket && bkEraserMode == 0 && !bkMulti && now - bkDownT < 300 &&
+                    Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) < dpf(10)) {
+                    bkLastTapT = 0L
+                    bkFillAt(bkDownX, bkDownY)                                 // SECCHIELLO attivo: basta un tocco
+                    return true
+                }
                 if (!bkMulti && !bkMoved && now - bkDownT < 300) {          // un tocco breve: forse è la prima metà di un doppio tap
-                    if (now - bkLastTapT < 350 && Math.hypot((bkDownX - bkLastTapX).toDouble(), (bkDownY - bkLastTapY).toDouble()) < dpf(30)) {
+                    // l'intervallo si misura tra i due appoggi (non tra le due levate): il doppio tap non deve essere velocissimo
+                    if (bkLastTapT != 0L && bkDownT - bkLastTapT < 450 && Math.hypot((bkDownX - bkLastTapX).toDouble(), (bkDownY - bkLastTapY).toDouble()) < dpf(40)) {
                         bkLastTapT = 0L
                         bkDoubleTap(bkDownX, bkDownY)
                         return true
                     }
-                    bkLastTapT = now; bkLastTapX = bkDownX; bkLastTapY = bkDownY
+                    bkLastTapT = bkDownT; bkLastTapX = bkDownX; bkLastTapY = bkDownY
                 } else bkLastTapT = 0L
                 if (!bkMulti && bkEraserMode != 0 && bkOpen == 0) {
                     val prima = bkStrokes.size
@@ -2888,6 +2925,7 @@ class MainActivity : Activity() {
         val tau = bkTau
         val b = bkB
         val edge = bkEdge
+        val edgeN = bkEdgeN
         val st = bkStrokesSnapshot()
         val peek = bkOpen
         val rings = bkRings
@@ -2899,8 +2937,8 @@ class MainActivity : Activity() {
             var bmp: Bitmap? = null
             var l: Array<Bitmap?>? = null
             try {
-                if (peek != 0) bmp = job.preview(tau, b, edge, st, peek == 2, rings, ringSens)?.let { rotateBmp(it, ori) }
-                else l = job.layers(tau, edge, st, pair, lightsMode, ringSens)
+                if (peek != 0) bmp = job.preview(tau, b, edge, edgeN, st, peek == 2, rings, ringSens)?.let { rotateBmp(it, ori) }
+                else l = job.layers(tau, st, pair, lightsMode, ringSens)
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "errore anteprima", t)
                 ui.post { toast("Anteprima: ${t.javaClass.simpleName} ${t.message ?: ""}") }
@@ -2916,6 +2954,7 @@ class MainActivity : Activity() {
                         bkPrevBmp = img; bkSetBmp(img)
                         if (rings && job.ringCount >= 0 && job.ringCount != bkRingToastN) { bkRingToastN = job.ringCount; toast("Luci rilevate: ${job.ringCount}") }
                     }
+                    if (job.fillNote.isNotEmpty()) { toast(job.fillNote); job.fillNote = "" }
                     if (strati != null) {
                         if (bkCur != null) bkStale = true                   // si sta disegnando: si aggiorna a tratto finito
                         else if (bkStrokesSnapshot() != st) bkPrevAgain = true
@@ -2929,7 +2968,7 @@ class MainActivity : Activity() {
 
     // ---- salvataggio e uscita ----
     /** "Impronta" dello stato di lavoro: serve a sapere se ci sono modifiche non ancora salvate. */
-    private fun bkSig(): Int = listOf(bkStrokes.size, bkStrokes.sumOf { it.contentHashCode() }, bkTau, bkB, bkEdge, bkMode, bkRings, bkRefine, bkRingTol).hashCode()
+    private fun bkSig(): Int = listOf(bkStrokes.size, bkStrokes.sumOf { it.contentHashCode() }, bkTau, bkB, bkEdge, bkEdgeN, bkMode, bkRings, bkRingTol).hashCode()
 
     private fun bkSave(exitAfter: Boolean = false) {
         if (bkStage != 4) return
@@ -2939,11 +2978,11 @@ class MainActivity : Activity() {
         val tau = bkTau
         val b = bkB
         val edge = bkEdge
+        val edgeN = bkEdgeN
         val st = bkStrokesSnapshot()
         val kept = bkFocusUri
         val spread = bkMode == 2
         val rings = bkRings
-        val refine = bkRefine
         val ringSens = 32.0 - 24.0 * bkRingTol
         val sig = bkSig()
         bkStage = 5
@@ -2951,7 +2990,7 @@ class MainActivity : Activity() {
         bkMsg("Salvataggio…")
         bkRefreshIcons()
         bkExec.execute {
-            val out = job.renderFinal(tau, b, edge, st, spread, rings, refine, ringSens)
+            val out = job.renderFinal(tau, b, edge, edgeN, st, spread, rings, ringSens)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val uriF = kept ?: try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }

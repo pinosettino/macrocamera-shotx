@@ -44,6 +44,9 @@ import kotlin.math.sqrt
  *
  * tau: tolleranza T (valore reale, consigliato 0.5..3.5, default 2.0)
  * b:   cursore B da 0 a 1 (0 = nessuna sfocatura extra; 1 = B_MAX_FRAC del lato lungo, con risposta più dolce all'inizio)
+ * edge0 (M0): sfumatura del contorno del soggetto (maschera 0), in px di lavoro, assoluta e piccola.
+ * edgeN (Mn): sfumatura dei confini tra livelli di sfocatura >= 1, RELATIVA alla differenza di sfocatura dei due livelli
+ *              (segue B da sola: confini tra livelli poco sfocati stretti, tra livelli molto sfocati larghi).
  *
  * Tutte le dimensioni "in pixel" sono ricondotte a frazioni del lato lungo (LAVORO = 1000, LOW = 504,
  * pari ai valori che nel codice Python valevano per una foto da 2016 px), quindi anteprima e finale si somigliano.
@@ -65,7 +68,9 @@ private const val RING_MAX = 300         // numero massimo di cerchi usati
 private const val RING_OVER = 0.0        // quota del disco che passa anche sopra il soggetto: 0 = tagliato dalla sagoma, 1 = sempre sovrapposto
 
 private const val LOW = 504.0           // lato lungo delle mappe a bassa risoluzione (in Python: k=0.25 su 2016 px)
-private const val EDGE_MAX = 14.0       // M=1 -> sfocatura del bordo della maschera: sigma 1 + 14 px a risoluzione LAVORO (~1.4% del lato lungo)
+private const val EDGE0_MAX = 8.0       // M0=1 -> sfumatura del contorno del soggetto: sigma 1 + 8 px a risoluzione LAVORO (~0.8% del lato lungo)
+private const val EDGE_N_K = 2.0        // Mn=1 -> sigma del confine tra due livelli = 2 x la differenza di sigma dei due livelli (risposta quadratica)
+private const val STROKE_SOFT = 2.0     // sfumatura minima applicata al momento del tratto (antialias); la sfumatura vera si aggiunge dopo
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 
 private val FRAZIONI = doubleArrayOf(0.08, 0.18, 0.35, 0.60, 1.0)   // sfocatura dei livelli 1..5, frazione di B
@@ -92,6 +97,18 @@ private inline fun <R> scoped(f: Scope.() -> R): R {
 
 private fun blur(src: Mat, dst: Mat, sigma: Double) =
     Imgproc.GaussianBlur(src, dst, Size(0.0, 0.0), sigma)
+
+/** Come blur(), ma per sigma grandi lavora su una copia ridotta (le maschere sono lisce): costo quasi costante. */
+private fun blurWide(src: Mat, dst: Mat, sigma: Double) {
+    if (sigma < 0.3) { src.copyTo(dst); return }
+    if (sigma <= 6.0) { blur(src, dst, sigma); return }
+    scoped {
+        val f = 3.0 / sigma
+        val sm = mat(); Imgproc.resize(src, sm, Size(), f, f, Imgproc.INTER_AREA)
+        val bl = mat(); blur(sm, bl, sigma * f)
+        Imgproc.resize(bl, dst, src.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+    }
+}
 
 private fun clip(m: Mat, lo: Double, hi: Double) {
     Core.max(m, Scalar(lo), m)
@@ -385,7 +402,6 @@ class SmartPatch(val x: Int, val y: Int, val w: Int, val h: Int, val alpha: Byte
 private class LvCache {
     var masks: List<Mat>? = null
     var tau = Double.NaN
-    var edge = Double.NaN
     val applied = ArrayList<FloatArray>()
 }
 
@@ -709,40 +725,20 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     /** La foto a fuoco allineata al fondo, alla stessa dimensione dell'anteprima (serve solo alla tinta rossa). */
     fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
 
-    fun renderBand(fr: Frame, m: List<Mat>, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false, rifina: Boolean = false) {
+    fun renderBand(fr: Frame, m: List<Mat>, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false) {
         scoped {
             val fb = mat(); warpBand(fuoco, wm, 1.0, x0, y0, bandW, bandH, fb, Imgproc.INTER_LANCZOS4)
             val fch = ArrayList<Mat>(); Core.split(fb, fch); fch.forEach { track(it) }
-            val mk: List<Mat> = if (rifina) {
-                // Rifinitura (solo nel salvataggio): il bordo delle maschere viene agganciato ai contorni della foto a piena
-                // risoluzione con un filtro guidato, ma può spostarsi al più di ~2 px di lavoro rispetto al disegnato.
-                val r = max(3, (0.004 * max(W, H)).toInt()); val pad = r + 2
-                val py0 = max(0, y0 - pad); val py1 = minOf(H, y0 + bandH + pad); val ph = py1 - py0
-                val gb = mat(); warpBand(fuoco, wm, 1.0, x0, py0, bandW, ph, gb, Imgproc.INTER_LINEAR)
-                val gr = mat(); Imgproc.cvtColor(gb, gr, Imgproc.COLOR_BGR2GRAY)
-                val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                val lim = max(2, (2.0 * max(W, H) / LAVORO).roundToInt())
-                val kb = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2.0 * lim + 1, 2.0 * lim + 1)))
-                val off = y0 - py0
-                m.map {
-                    val x = mat(); sampleBand(it, W, H, x0, py0, bandW, ph, x)
-                    val g = mat()
-                    if (Core.minMaxLoc(x).maxVal > 0.001) {
-                        guided(g01, x, r, 1e-3, g)
-                        val lo = mat(); Imgproc.erode(x, lo, kb); val hi = mat(); Imgproc.dilate(x, hi, kb)
-                        Core.max(g, lo, g); Core.min(g, hi, g); clip(g, 0.0, 1.0)
-                    } else x.copyTo(g)
-                    track(g.submat(off, off + bandH, 0, bandW).clone())
-                }
-            } else m.map { val x = mat(); sampleBand(it, W, H, x0, y0, bandW, bandH, x); x }
-            // peso di ogni livello: i livelli sono annidati, quindi le differenze sono >= 0 e la somma fa 1
+            val mk: List<Mat> = m.map { val x = mat(); sampleBand(it, W, H, x0, y0, bandW, bandH, x); x }
+            // Livello continuo L = somma delle maschere annidate (0 = nitido ... 5 = sfocatura massima). Il peso di ogni livello
+            // è una "tenda" centrata sul suo numero (somma sempre 1). Con confini separati coincide con le differenze tra maschere;
+            // con confini condivisi la transizione attraversa i livelli intermedi invece di saltarli.
+            val lev = mat(); mk[0].copyTo(lev)
+            for (k in 1..4) Core.add(lev, mk[k], lev)
             val w = Array(6) { n ->
                 val d = mat()
-                when (n) {
-                    0 -> mk[0].convertTo(d, CvType.CV_32F, -1.0, 1.0)
-                    5 -> mk[4].copyTo(d)
-                    else -> Core.subtract(mk[n - 1], mk[n], d)
-                }
+                Core.absdiff(lev, Scalar(n.toDouble()), d)
+                d.convertTo(d, CvType.CV_32F, -1.0, 1.0)
                 clip(d, 0.0, 1.0); d
             }
             val accs = ArrayList<Mat>()
@@ -829,8 +825,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Sfocatura gaussiana aggiuntiva (frazione del lato lungo) per la posizione b del cursore.
      *  Ampiezza FISSA, indipendente da quanto la seconda foto risulti sfocata: così il cursore ha sempre un effetto visibile. */
-    /** Cursore M (0..1) -> sigma di sfumatura del bordo. Quadratico: più fine vicino a 0, dove 0 = comportamento originale. */
-    private fun edgeSigma(v: Double): Double = 1.0 + EDGE_MAX * v * v
+    /** Cursore M0 (0..1) -> sigma di sfumatura del contorno del soggetto (px di lavoro). Quadratico: più fine vicino a 0. */
+    private fun edge0Sigma(v: Double): Double = 1.0 + EDGE0_MAX * v * v
 
     /** Maschera di partenza: GrabCut (calcolato solo quando T cambia, poi in cache); se non riesce, la sola nitidezza. */
     private fun alphaGrab(s: Mat, tau: Double, edge: Double): Mat {
@@ -848,33 +844,60 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     /** Le 5 maschere annidate: la 1 è lo sfondo stimato (T, M), le altre nascono vuote; poi si rigiocano i ritocchi. */
     // Cache delle 5 maschere: dopo un nuovo tratto si applica solo quel tratto, non si rifanno tutti da capo.
     @Volatile var ringCount = -1                      // luci rilevate nell'ultima anteprima con gli anelli
-    private val lvView = LvCache()                        // maschere per vista e rendering (bordi con M)
-    private val lvPres = LvCache()                        // maschere a bordo fisso: decidono quali luci hanno l'anello
+    private val lvView = LvCache()                        // maschere a bordo quasi netto: la sfumatura M0/Mn si aggiunge dopo (ammorbidisci)
 
-    /** Le 5 maschere annidate (copie: chi le riceve le rilascia). La 1 è lo sfondo stimato, le altre nascono vuote. */
-    private fun makeLevels(s: Mat, tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, cache: LvCache = lvView): List<Mat> {
-        val edge = edgeSigma(edgeCursor)
+    /** Le 5 maschere annidate a bordo quasi netto (copie: chi le riceve le rilascia). La 1 è lo sfondo stimato, le altre nascono vuote. */
+    private fun makeLevels(s: Mat, tau: Double, strokes: List<FloatArray>?): List<Mat> {
+        val cache = lvView
         val tq = Math.round(tau * 20.0) / 20.0
         val st = strokes.orEmpty()
         var cur = cache.masks
-        val valida = cur != null && cache.tau == tq && cache.edge == edge && cache.applied.size <= st.size &&
+        val valida = cur != null && cache.tau == tq && cache.applied.size <= st.size &&
             cache.applied.indices.all { cache.applied[it] === st[it] }
         if (!valida) {
             cur?.forEach { it.release() }
-            val aw = alphaGrab(s, tau, edge)
+            val aw = alphaGrab(s, tau, 1.0)
             val m1 = Mat(); aw.convertTo(m1, CvType.CV_32F, -1.0, 1.0); aw.release(); clip(m1, 0.0, 1.0)
             cur = listOf(m1) + List(4) { Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F) }
-            cache.masks = cur; cache.tau = tq; cache.edge = edge; cache.applied.clear()
+            cache.masks = cur; cache.tau = tq; cache.applied.clear()
         }
         val m = cur!!
-        val sg = max(2.0, edge)
         try {
-            for (i in cache.applied.size until st.size) { applicaTratto(m, st[i], sg); cache.applied.add(st[i]) }
+            for (i in cache.applied.size until st.size) { applicaTratto(m, st[i], STROKE_SOFT); cache.applied.add(st[i]) }
+            if (st.isEmpty() || st[st.size - 1][0].toInt() !in 300..304) fillNote = ""      // il messaggio vale solo per un secchiello appena dato
         } catch (t: Throwable) {
             m.forEach { it.release() }; cache.masks = null; cache.applied.clear()      // cache incoerente: si rifà da capo
             throw t
         }
         return m.map { it.clone() }
+    }
+
+    /**
+     * Aggiunge la sfumatura ai confini, a valle di tutti i tratti, uguale per ogni strumento (pennello, smart, secchiello, riempi).
+     * Maschera 0 (contorno del soggetto): sigma assoluta M0. Maschera k >= 1 (confine tra i livelli k e k+1): sigma = Mn
+     * per la differenza di sfocatura dei due livelli, quindi segue B. Poi si ri-impone l'annidamento m[k] <= m[k-1].
+     * Ritorna copie nuove; 'raw' resta di chi chiama.
+     */
+    private fun ammorbidisci(raw: List<Mat>, e0: Double, eN: Double, fraz: DoubleArray, bFrac: Double): List<Mat> {
+        val kL = LAVORO / LOW
+        val sl = DoubleArray(6)                                         // sigma dei livelli 1..5 in px di lavoro (stessa regola di build())
+        for (lv in 0..4) sl[lv + 1] = max(1.8, fraz[lv] * bFrac * LOW) * kL
+        val out = ArrayList<Mat>()
+        for (k in 0..4) {
+            val d = Mat()
+            if (k == 0) {
+                val tot = edge0Sigma(e0.coerceIn(0.0, 1.0))
+                blurWide(raw[0], d, Math.sqrt(max(0.0, tot * tot - 1.0)))   // alphaGrab ha già sfumato di 1 px
+            } else {
+                val v = eN.coerceIn(0.0, 1.0)
+                val tot = max(1.0, EDGE_N_K * v * v * (sl[k + 1] - sl[k]))
+                blurWide(raw[k], d, tot)
+            }
+            clip(d, 0.0, 1.0)
+            if (k > 0) Core.min(d, out[k - 1], d)
+            out.add(d)
+        }
+        return out
     }
 
     private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
@@ -912,6 +935,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val x = (u * lbl.cols()).toInt().coerceIn(0, lbl.cols() - 1)
             val y = (v * lbl.rows()).toInt().coerceIn(0, lbl.rows() - 1)
             val l0 = lbl.get(y, x)[0]
+            fillNote = if (l0 > 0) "" else "Niente da riempire: il punto toccato non appartiene alla zona del livello inferiore"
             if (l0 > 0) {
                 val comp = mat(); Core.compare(lbl, Scalar(l0), comp, Core.CMP_EQ)
                 val cf = mat(); comp.convertTo(cf, CvType.CV_32F, 1.0 / 255.0, 0.0)
@@ -1079,6 +1103,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.3)
     }
 
+    /** Messaggio del secchiello andato a vuoto (l'Activity lo mostra e lo azzera). */
+    @Volatile var fillNote = ""
+
     /** Dati per capire cosa è successo (mostrati dall'app a fine elaborazione). */
     var diag = ""
         private set
@@ -1139,10 +1166,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
      *  Le maschere sono a bordo netto, nel canale alfa. Nessuna sfocatura viene calcolata qui. */
     @Volatile var lastCircles: FloatArray? = null         // luci attive (cx, cy, r nella foto a fuoco), per mostrarle nella modalità LUCI
 
-    fun layers(tau: Double, edgeCursor: Double, strokes: List<FloatArray>?, pair: Int, lights: Boolean = false, ringSens: Double = RING_SENS): Array<Bitmap?>? {
+    fun layers(tau: Double, strokes: List<FloatArray>?, pair: Int, lights: Boolean = false, ringSens: Double = RING_SENS): Array<Bitmap?>? {
         val c = comp ?: return null
         val s = sMap ?: return null
-        val m = makeLevels(s, tau, edgeCursor, strokes)
+        val m = makeLevels(s, tau, strokes)
         val res = arrayOfNulls<Bitmap>(3)
         try {
             scoped {
@@ -1171,35 +1198,38 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    fun preview(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false, rings: Boolean = false, ringSens: Double = RING_SENS): Bitmap? {
+    fun preview(tau: Double, bCursor: Double, edge0: Double = 0.0, edgeN: Double = 0.0, strokes: List<FloatArray>? = null, spread: Boolean = false, rings: Boolean = false, ringSens: Double = RING_SENS): Bitmap? {
         val c = comp ?: return null
         val s = sMap ?: return null
         c.ringSens = ringSens
         if (rings) { c.active = c.lightList(strokes); ringCount = c.numCircles() }
-        val m = makeLevels(s, tau, edgeCursor, strokes)
+        val raw = makeLevels(s, tau, strokes)
+        var m: List<Mat>? = null
         var fr: Frame? = null
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
         val rgba = Mat()
         try {
-            fr = c.build(m[0], extraFrac(bCursor), frazioni(m, spread), rings)
-            if (rings) { val mp = makeLevels(s, tau, 0.0, strokes, lvPres); try { c.preparaAnelli(fr, mp) } finally { mp.forEach { it.release() } } }
-            c.renderBand(fr, m, 0, 0, c.W, c.H, out, rings)
+            val bf = extraFrac(bCursor); val fz = frazioni(raw, spread)
+            val ms = ammorbidisci(raw, edge0, edgeN, fz, bf); m = ms
+            fr = c.build(ms[0], bf, fz, rings)
+            if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
+            c.renderBand(fr, ms, 0, 0, c.W, c.H, out, rings)
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)
             return bmp
         } finally {
-            fr?.release(); m.forEach { it.release() }; out.release(); rgba.release()
+            fr?.release(); raw.forEach { it.release() }; m?.forEach { it.release() }; out.release(); rgba.release()
         }
     }
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
-    fun renderFinal(tau: Double, bCursor: Double, edgeCursor: Double = 0.0, strokes: List<FloatArray>? = null,
-                    spread: Boolean = false, rings: Boolean = false, refine: Boolean = false, ringSens: Double = RING_SENS): ByteArray? {
+    fun renderFinal(tau: Double, bCursor: Double, edge0: Double = 0.0, edgeN: Double = 0.0, strokes: List<FloatArray>? = null,
+                    spread: Boolean = false, rings: Boolean = false, ringSens: Double = RING_SENS): ByteArray? {
         val s = sMap ?: return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
-        var m: List<Mat>? = null; var fr: Frame? = null; var out: Mat? = null
+        var raw: List<Mat>? = null; var m: List<Mat>? = null; var fr: Frame? = null; var out: Mat? = null
         try {
             f = decode(focusJpeg, 1); g = decode(bgJpeg, 1)
             if (f.empty() || g.empty()) { failReason = "memoria insufficiente"; return null }
@@ -1208,15 +1238,17 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             c = Composer(f, g, wF, sbFrac)
             c.ringSens = ringSens
             if (rings) c.active = c.lightList(strokes)
-            val lv = makeLevels(s, tau, edgeCursor, strokes); m = lv
-            fr = c.build(lv[0], extraFrac(bCursor), frazioni(lv, spread), rings)
-            if (rings) { val mp = makeLevels(s, tau, 0.0, strokes, lvPres); try { c.preparaAnelli(fr, mp) } finally { mp.forEach { it.release() } } }
+            val rw = makeLevels(s, tau, strokes); raw = rw
+            val bf = extraFrac(bCursor); val fz = frazioni(rw, spread)
+            val lv = ammorbidisci(rw, edge0, edgeN, fz, bf); m = lv
+            fr = c.build(lv[0], bf, fz, rings)
+            if (rings) c.preparaAnelli(fr, rw)
             out = Mat(c.H, c.W, CvType.CV_8UC3)
             val bandH = max(16, 1_500_000 / c.W)
             var y = 0
             while (y < c.H) {
                 val bh = minOf(bandH, c.H - y)
-                c.renderBand(fr, lv, 0, y, c.W, bh, out, rings, refine)
+                c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
                 y += bh
             }
             val enc = MatOfByte()
@@ -1227,7 +1259,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             failReason = t.message ?: t.javaClass.simpleName
             return null
         } finally {
-            fr?.release(); m?.forEach { it.release() }; out?.release(); c?.release(); f?.release(); g?.release()
+            fr?.release(); raw?.forEach { it.release() }; m?.forEach { it.release() }; out?.release(); c?.release(); f?.release(); g?.release()
         }
     }
 
@@ -1238,7 +1270,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         sMap?.release(); sMap = null
         imgWork?.release(); imgWork = null
         gcAlpha?.release(); gcAlpha = null
-        for (cch in listOf(lvView, lvPres)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.applied.clear() }
+        for (cch in listOf(lvView)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.applied.clear() }
     }
 
     /** Inserisce nel JPEG nuovo il segmento APP1/Exif di quello originale (orientamento, modello, data...). */
