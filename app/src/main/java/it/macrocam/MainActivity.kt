@@ -2660,7 +2660,6 @@ class MainActivity : Activity() {
 
     private fun bkFillAt(x: Float, y: Float) {
         if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
-        if (bkPair == 2) { toast("La coppia 0/1 non si riempie col doppio tap"); bkRequestPreview(); return }
         val p = bkViewToMask(x, y) ?: run { toast("Tocco fuori dall'immagine"); return }
         bkStrokes.add(floatArrayOf(300f + bkPair, p[0], p[1])); bkRedo.clear()
         bkPeekLook()

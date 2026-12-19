@@ -939,7 +939,11 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     @Volatile var ringCount = -1                      // luci rilevate nell'ultima anteprima con gli anelli
     private val lvView = LvCache()                        // maschere a bordo quasi netto: la sfumatura M0/Mn si aggiunge dopo (ammorbidisci)
 
-    /** Le 5 maschere a bordo quasi netto, nell'ordine delle coppie (copie: chi le riceve le rilascia). La 2 (coppia 0/1) è lo sfondo stimato, le altre nascono vuote. */
+    /**
+     * Le 5 maschere annidate a bordo quasi netto, nell'ordine delle coppie (copie: chi le riceve le rilascia). La maschera k vale
+     * "tutto dal livello k-1 in poi" (0 = da -1, 1 = da 0, 2 = da 1, 3 = da 2, 4 = da 3), ognuna dentro la precedente.
+     * Partono piene le prime due (nessun livello davanti); la terza è lo sfondo stimato; le ultime due vuote.
+     */
     private fun makeLevels(s: Mat, tau: Double, strokes: List<FloatArray>?): List<Mat> {
         val cache = lvView
         val tq = Math.round(tau * 20.0) / 20.0
@@ -951,7 +955,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             cur?.forEach { it.release() }
             val aw = alphaGrab(s, tau, 1.0)
             val m1 = Mat(); aw.convertTo(m1, CvType.CV_32F, -1.0, 1.0); aw.release(); clip(m1, 0.0, 1.0)
-            cur = listOf(Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F), Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F), m1,
+            cur = listOf(Mat.ones(m1.rows(), m1.cols(), CvType.CV_32F), Mat.ones(m1.rows(), m1.cols(), CvType.CV_32F), m1,
                 Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F), Mat.zeros(m1.rows(), m1.cols(), CvType.CV_32F))
             cache.masks = cur; cache.tau = tq; cache.applied.clear()
         }
@@ -967,8 +971,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /**
-     * Costruisce i livelli pronti per il rendering. Le 5 maschere grezze seguono l'ordine delle coppie:
-     * 0 = livello -2, 1 = livello -1 (maschere annidate: 0 dentro 1), 2 = livelli >= 1, 3 = >= 2, 4 = >= 3 (annidate come prima).
+     * Costruisce i livelli pronti per il rendering. Le 5 maschere grezze sono la catena annidata (0 = da -1 in poi, 1 = da 0, 2 = da 1, 3 = da 2, 4 = da 3).
+     * Ciò che è scontornato dalla maschera 0 è il livello -2; ciò che è scontornato dalla 1 (e non dalla 0) è il livello -1.
      * Dietro: sfumatura aggiunta a valle, uguale per ogni strumento. Maschera 0/1: sigma assoluta M0; confini 1/2 e 2/3:
      * sigma = Mn per la differenza di sfocatura dei due livelli. Davanti: la sagoma di ogni livello si sfuma col RAGGIO del livello
      * (un livello davanti sfoca quello che sta dietro), con M0 come minimo; si sovrappone poi alla scena, quindi "taglia" tutti i livelli dietro.
@@ -996,33 +1000,33 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
         val scene = Mat(); soft[0].copyTo(scene); Core.add(scene, soft[1], scene); Core.add(scene, soft[2], scene)
         val bg1 = soft[0]; soft[1].release(); soft[2].release()
-        val haDavanti = Core.minMaxLoc(raw[0]).maxVal > 0.5 || Core.minMaxLoc(raw[1]).maxVal > 0.5
+        val haDavanti = Core.minMaxLoc(raw[0]).minVal < 0.5 || Core.minMaxLoc(raw[1]).minVal < 0.5
         if (!haDavanti) return Lv(bg1, scene, null, null, null, null, null)
         val se = edge0Sigma(e0c)
         val s1 = max(se, fraz[0] * bFrac * LOW * kL)
         val s2 = max(se, fraz[1] * bFrac * LOW * kL)
-        val f1u = Mat(); Core.max(raw[1], raw[0], f1u)                   // tutto ciò che sta davanti al livello 0 (-1 e -2)
+        val w2 = Mat(); raw[0].convertTo(w2, CvType.CV_32F, -1.0, 1.0)     // livello -2: ciò che è scontornato dalla maschera 0
+        val f1u = Mat(); raw[1].convertTo(f1u, CvType.CV_32F, -1.0, 1.0)   // tutto ciò che sta davanti al livello 0 (-1 e -2)
         val a1 = Mat(); blurWide(f1u, a1, s1); clip(a1, 0.0, 1.0)
-        val a2 = Mat(); blurWide(raw[0], a2, s2); clip(a2, 0.0, 1.0)
-        val w2 = raw[0].clone()
-        val w1 = Mat(); Core.subtract(f1u, raw[0], w1); clip(w1, 0.0, 1.0)
+        val a2 = Mat(); blurWide(w2, a2, s2); clip(a2, 0.0, 1.0)
+        val w1 = Mat(); Core.subtract(f1u, w2, w1); clip(w1, 0.0, 1.0)     // solo il livello -1
         val dil = Mat(); Imgproc.dilate(f1u, dil, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0)))
         val fd = Mat(); blurWide(dil, fd, 2.5); clip(fd, 0.0, 1.0)
         dil.release(); f1u.release()
         return Lv(bg1, scene, a1, a2, w1, w2, fd)
     }
 
-    /** Coppia -> maschera del livello "inferiore" entro cui il pennello resta (-1 per nessuna). */
-    private fun lowerIdx(k: Int): Int = when (k) { 0 -> 1; 3 -> 2; 4 -> 3; else -> -1 }
+    /** Maschera della coppia precedente, entro cui il pennello resta (-1 per la prima coppia). */
+    private fun lowerIdx(k: Int): Int = k - 1
 
     /** Maschere che la gomma cancella lavorando sulla coppia k: la sua e quelle racchiuse in essa. */
-    private fun innerOf(k: Int): IntArray = when (k) { 0 -> intArrayOf(0); 1 -> intArrayOf(1, 0); 2 -> intArrayOf(2, 3, 4); 3 -> intArrayOf(3, 4); else -> intArrayOf(4) }
+    private fun innerOf(k: Int): IntArray = IntArray(5 - k) { k + it }
 
     private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
         val code = st[0].toInt()
         if (code == 200) {                                  // INVERTI: scambia dentro e fuori nella maschera della coppia 0/1 (sfondo)
             m[2].convertTo(m[2], CvType.CV_32F, -1.0, 1.0)
-            Core.min(m[3], m[2], m[3]); Core.min(m[4], m[3], m[4])
+            Core.min(m[2], m[1], m[2]); Core.min(m[3], m[2], m[3]); Core.min(m[4], m[3], m[4])
             return
         }
         if (code in 300..304) { riempiZona(m, code - 300, st[1], st[2]); return }   // doppio tap: secchiello
@@ -1042,10 +1046,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Secchiello: la zona collegata sotto il punto (u, v), nel livello inferiore della coppia i, passa alla maschera i. */
     private fun riempiZona(m: List<Mat>, i: Int, u: Float, v: Float) {
-        if (i !in 0..4 || i == 2) return                   // la coppia 0/1 non ha un livello inferiore
+        if (i !in 0..4) return
         scoped {
             val zone = mat()
-            if (i == 1) m[2].convertTo(zone, CvType.CV_32F, -1.0, 1.0) else m[lowerIdx(i)].copyTo(zone)     // coppia -1/0: il livello 0 è tutto ciò che non è sfondo
+            if (i == 0) track(Mat.ones(m[0].rows(), m[0].cols(), CvType.CV_32F)).copyTo(zone) else m[i - 1].copyTo(zone)     // coppia -2/-1: sotto non c'è nulla, il doppio tap riempie tutto
             val bin = mat(); Imgproc.threshold(zone, bin, 0.5, 255.0, Imgproc.THRESH_BINARY)
             val b8 = mat(); bin.convertTo(b8, CvType.CV_8U)
             val lbl = mat(); Imgproc.connectedComponents(b8, lbl, 4, CvType.CV_32S)
