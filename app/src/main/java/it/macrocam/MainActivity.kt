@@ -1102,12 +1102,12 @@ class MainActivity : Activity() {
         for (i in 0..6) bkLevelBtns.add(edBtn(bkLevelNames[i]).apply {
             textSize = 15f; setOnClickListener { bkSelLevel = i; bkLevelUi(); bkApplyEditUi() }
         })
-        bkLevelsBtn = edBtn("Levels").apply { textSize = 12f; maxLines = 2; setOnClickListener { bkLevelsToggle() } }
+        bkLevelsBtn = edBtn("Levels").apply { textSize = 11f; maxLines = 1; setOnClickListener { bkLevelsToggle() } }
         // finestra Levels: in alto le coppie, sotto i singoli livelli, poi i due cursori del livello scelto e l'icona dell'anteprima
         bkSliderLB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkSetLevelB(bkSelLevel, v.toDouble()) } }
         bkSliderLM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkLvM[bkSelLevel] = v.toDouble(); bkRefreshSoon() } }
         bkLvTitle = TextView(this).apply { setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER }
-        bkLvPrevBtn = edBtn("Preview").apply { textSize = 9f; setOnClickListener { bkLevelsPreview() } }
+        bkLvPrevBtn = edBtn("Preview").apply { textSize = 8f; setPadding(0, 0, 0, 0); setOnClickListener { bkLevelsPreview() } }
         bkLvTopRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (rowBtns in listOf<List<TextView>>(bkPairBtns, bkLevelBtns)) {
             val row = LinearLayout(this)
@@ -1154,7 +1154,7 @@ class MainActivity : Activity() {
             }
         }
         bkModeBtns.clear()
-        for (n in 1..1) bkModeBtns.add(edBtn("Preview").apply { textSize = 9f; setOnClickListener { bkTogglePreview(n) } })
+        for (n in 1..1) bkModeBtns.add(edBtn("Preview").apply { textSize = 8f; setPadding(0, 0, 0, 0); setOnClickListener { bkTogglePreview(n) } })
         bkRingBtn = edBtn("◎").apply {
             textSize = 20f
             setOnClickListener { bkRings = !bkRings; bkPeekLook(); bkApplyEditUi(); if (bkOpen != 0) bkRequestPreview() }
@@ -1172,7 +1172,7 @@ class MainActivity : Activity() {
         val colA = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val colB = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (b in listOf(maniglia) + bkModeBtns + origBtn) colA.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
-        val prjBtn = edBtn("Project").apply { textSize = 9f; setOnClickListener { bkProjectMenu() } }
+        val prjBtn = edBtn("Project").apply { textSize = 8f; setPadding(0, 0, 0, 0); setOnClickListener { bkProjectMenu() } }
         for (b in listOf(bkRingBtn, prjBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         bkPeekBtn.addView(colA); bkPeekBtn.addView(colB, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(4) })
         bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
@@ -2503,7 +2503,7 @@ class MainActivity : Activity() {
             bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkSelLevel, 0xE61565C0.toInt()) }
             look(bkLvPrevBtn, bkOpen != 0, 0xE6EF6C00.toInt())
             look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
-            bkLevelsBtn.text = "Levels\n" + bkPairLabels[bkPair]
+            bkLevelsBtn.text = "Levels " + bkPairLabels[bkPair]
         }
         look(bkTintBtn, true, if (bkGreen) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE

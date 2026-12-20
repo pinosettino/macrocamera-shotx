@@ -1006,9 +1006,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val s2 = max(1.0, Math.hypot(sl[0] * kL, EDGE0_MAX * lm[0].coerceIn(0.0, 1.0).let { it * it }))
         val w2 = Mat(); raw[0].convertTo(w2, CvType.CV_32F, -1.0, 1.0)     // livello -2: ciò che è scontornato dalla maschera 0
         val f1u = Mat(); raw[1].convertTo(f1u, CvType.CV_32F, -1.0, 1.0)   // tutto ciò che sta davanti al livello 0 (-1 e -2)
-        val a1 = Mat(); blurWide(f1u, a1, s1); clip(a1, 0.0, 1.0)
+        val w1 = Mat(); Core.subtract(f1u, w2, w1); clip(w1, 0.0, 1.0)     // solo il livello -1 (senza gli oggetti del -2)
+        val a1 = Mat(); blurWide(w1, a1, s1); clip(a1, 0.0, 1.0)           // il livello -1 non ridisegna gli oggetti del -2: sotto il loro bordo c'è la scena
         val a2 = Mat(); blurWide(w2, a2, s2); clip(a2, 0.0, 1.0)
-        val w1 = Mat(); Core.subtract(f1u, w2, w1); clip(w1, 0.0, 1.0)     // solo il livello -1
         val dil = Mat(); Imgproc.dilate(f1u, dil, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0)))
         val fd = Mat(); blurWide(dil, fd, 2.5); clip(fd, 0.0, 1.0)
         dil.release(); f1u.release()
