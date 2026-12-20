@@ -690,7 +690,7 @@ class MainActivity : Activity() {
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
     private var bkPair = 2                            // coppia di livelli in lavorazione: 0 = −2/−1, 1 = −1/0, 2 = 0/1, 3 = 1/2, 4 = 2/3, 5 = 3/4
-    private var bkGreen = false
+    private var bkTintMode = 1                        // velo delle maschere: 0 = verde, 1 = rosso, 2 = spento
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private var bkContour = false
@@ -1074,7 +1074,7 @@ class MainActivity : Activity() {
         bkMinusBtn = edBtn("").apply { bkSym(this, "−"); setOnClickListener { bkSetEraser(1) } }
         bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
-        bkTintBtn = edBtn("Colour").apply { setOnClickListener { bkGreen = !bkGreen; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
+        bkTintBtn = edBtn("Colour").apply { setOnClickListener { bkTintMode = (bkTintMode + 1) % 3; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
         bkLightBtn = edBtn("Lights").apply {
             setOnClickListener {
                 bkLightMode = !bkLightMode
@@ -2505,7 +2505,7 @@ class MainActivity : Activity() {
             look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
             bkLevelsBtn.text = "Levels " + bkPairLabels[bkPair]
         }
-        look(bkTintBtn, true, if (bkGreen) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
+        look(bkTintBtn, true, when (bkTintMode) { 0 -> 0xE62E7D32.toInt(); 1 -> 0xE6C62828.toInt(); else -> 0xE6555555.toInt() })
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
@@ -2888,7 +2888,7 @@ class MainActivity : Activity() {
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         val smart = Math.abs(c[0]) > 20f
-        val hdr = if (Math.abs(c[0]) in 21f..25f) 3 else 2
+        val hdr = if (Math.abs(c[0]) in 21f..26f) 3 else 2
         bkSmartBase = null
         if (c.size >= hdr + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
@@ -2972,15 +2972,18 @@ class MainActivity : Activity() {
         if (dirty != null) cv.clipRect(dirty)
         fun velo(col: Int) = Paint().apply { colorFilter = PorterDuffColorFilter(col, PorterDuff.Mode.SRC_IN) }
         fun tono(a: Int, forte: Boolean): Int {
-            val c = if (forte) (if (bkGreen) Color.rgb(0, 110, 0) else Color.rgb(130, 0, 0))
-                    else (if (bkGreen) Color.rgb(90, 255, 90) else Color.rgb(255, 90, 90))
+            val verde = bkTintMode == 0
+            val c = if (forte) (if (verde) Color.rgb(0, 110, 0) else Color.rgb(130, 0, 0))
+                    else (if (verde) Color.rgb(90, 255, 90) else Color.rgb(255, 90, 90))
             return (c and 0x00FFFFFF) or (a shl 24)
         }
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
         if (bkOrigView) return
         val lo = l[1]
-        lo?.let { cv.drawBitmap(it, 0f, 0f, velo(tono(69, false))) }
-        l[2]?.let { cv.drawBitmap(it, 0f, 0f, velo(if (lo == null) tono(77, false) else tono(97, true))) }
+        if (bkTintMode != 2) {                            // velo spento: si vede solo la foto (e, se attivo, il Contour)
+            lo?.let { cv.drawBitmap(it, 0f, 0f, velo(tono(69, false))) }
+            l[2]?.let { cv.drawBitmap(it, 0f, 0f, velo(if (lo == null) tono(77, false) else tono(97, true))) }
+        }
         if (bkContour) {
             // bordo = sagoma spostata di 2 px nelle quattro direzioni, meno la sagoma stessa
             val fuori = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
