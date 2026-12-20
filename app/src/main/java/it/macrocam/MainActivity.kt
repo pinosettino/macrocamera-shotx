@@ -1172,7 +1172,7 @@ class MainActivity : Activity() {
         val colA = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val colB = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (b in listOf(maniglia) + bkModeBtns + origBtn) colA.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
-        val prjBtn = edBtn("PRJ").apply { textSize = 13f; setOnClickListener { bkSaveProject() } }
+        val prjBtn = edBtn("Project").apply { textSize = 9f; setOnClickListener { bkProjectMenu() } }
         for (b in listOf(bkRingBtn, prjBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         bkPeekBtn.addView(colA); bkPeekBtn.addView(colB, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(4) })
         bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
@@ -1239,7 +1239,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(Color.WHITE) }
             setPadding(dp(2), dp(2), dp(2), dp(2))
             setOnClickListener { lastUri?.let { u -> openPhoto(u) } }
-            setOnLongClickListener { bkProjectPicker() }
+            setOnLongClickListener { bkProjectOpenWindow() }
         }
         frame.addView(thumbV, FrameLayout.LayoutParams(MP, MP))
         pile.addView(frame, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.TOP or Gravity.END))
@@ -2542,16 +2542,17 @@ class MainActivity : Activity() {
         if (::bkSliderLB.isInitialized) bkLevelUi()
     }
 
-    /** B di un livello: da ogni lato il valore assoluto non cala allontanandosi dal fuoco, quindi i vicini si spostano insieme al cursore. */
-    private fun bkSetLevelB(i: Int, v: Double) {
+    /** B minimo di un livello: il valore del livello più vicino al fuoco (per −1 e 1 è 0, cioè B del livello 0). */
+    private fun bkLvLo(i: Int): Double = when (i) { 0 -> bkLvB[1]; 1, 2, 3 -> 0.0; else -> bkLvB[i - 1] }
+
+    /** B di un livello: il cursore (0..1) percorre l'intervallo dal valore del livello più vicino fino al massimo.
+     *  Alzando un livello, il minimo di quelli più lontani sale e li trascina; abbassandolo non si trascina mai nessuno. */
+    private fun bkSetLevelB(i: Int, f: Double) {
         if (i == 2) return
-        bkLvB[i] = v.coerceIn(0.0, 1.0)
-        if (i == 0) { if (bkLvB[1] > bkLvB[0]) bkLvB[1] = bkLvB[0] }
-        else if (i == 1) { if (bkLvB[0] < bkLvB[1]) bkLvB[0] = bkLvB[1] }
-        else {
-            for (j in i + 1..6) if (bkLvB[j] < bkLvB[i]) bkLvB[j] = bkLvB[i]
-            for (j in 3 until i) if (bkLvB[j] > bkLvB[i]) bkLvB[j] = bkLvB[i]
-        }
+        val lo = bkLvLo(i)
+        bkLvB[i] = lo + f.coerceIn(0.0, 1.0) * (1.0 - lo)
+        if (i == 1) { if (bkLvB[0] < bkLvB[1]) bkLvB[0] = bkLvB[1] }
+        else if (i >= 3) for (j in i + 1..6) if (bkLvB[j] < bkLvB[i]) bkLvB[j] = bkLvB[i]
         bkRefreshSoon()
     }
 
@@ -2561,7 +2562,8 @@ class MainActivity : Activity() {
         bkLvTitle.text = bkLevelNames[i]
         bkSliderLB.visibility = if (i == 2) View.INVISIBLE else View.VISIBLE
         bkSliderLM.visibility = if (i == 6) View.INVISIBLE else View.VISIBLE
-        bkSliderLB.f = bkLvB[i].toFloat(); bkSliderLB.invalidate()
+        val lo = bkLvLo(i)
+        bkSliderLB.f = (if (i == 2 || lo >= 0.999) 0.0 else (bkLvB[i] - lo) / (1.0 - lo)).toFloat(); bkSliderLB.invalidate()
         bkSliderLM.f = bkLvM[i].toFloat(); bkSliderLM.invalidate()
     }
 
@@ -2652,38 +2654,128 @@ class MainActivity : Activity() {
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
             put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
         }
-        toast("Salvo il progetto…")
+        toast("Saving project…")
         Thread {
             try {
                 val name = "bokeh_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date()) + ".bkp"
-                java.util.zip.ZipOutputStream(java.io.File(bkProjectDir(), name).outputStream().buffered()).use { z ->
+                val pf = java.io.File(bkProjectDir(), name)
+                java.util.zip.ZipOutputStream(pf.outputStream().buffered()).use { z ->
                     z.putNextEntry(java.util.zip.ZipEntry("meta.json")); z.write(meta.toString().toByteArray()); z.closeEntry()
                     z.putNextEntry(java.util.zip.ZipEntry("focus.jpg")); z.write(f); z.closeEntry()
                     z.putNextEntry(java.util.zip.ZipEntry("bg.jpg")); z.write(g); z.closeEntry()
                 }
-                ui.post { toast("Progetto salvato: $name") }
+                val shared = bkShareProjectCopy(pf)
+                ui.post { toast(if (shared) "Project saved: $name (copy in Download/MacroCamera)" else "Project saved: $name") }
             } catch (e: Exception) { ui.post { toast("Progetto non salvato: ${e.message}") } }
         }.start()
     }
 
-    /** Elenco dei progetti (pressione lunga sulla miniatura, nella schermata della fotocamera). */
-    private fun bkProjectPicker(): Boolean {
-        if (bkStage != 0 || busy) { toast("Chiudi prima il ritocco in corso"); return true }
+    /** Copia pubblica del progetto in Download/MacroCamera: resiste alla disinstallazione, così dopo una nuova installazione si riapre senza rifare la foto. */
+    private fun bkShareProjectCopy(file: java.io.File): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 29) return false
+        return try {
+            val cv = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/MacroCamera")
+            }
+            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return false
+            val o = contentResolver.openOutputStream(uri) ?: return false
+            o.use { out -> file.inputStream().use { it.copyTo(out) } }
+            true
+        } catch (e: Exception) { false }
+    }
+
+    /** Tasto Project: salvare il progetto o aprirne un altro. */
+    private fun bkProjectMenu() {
+        if (bkStage != 4) return
+        if (bkDlg?.isShowing == true) return
+        bkDlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setItems(arrayOf("Save project", "Open project")) { _, i -> if (i == 0) bkSaveProject() else bkProjectOpenWindow() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    /** Miniatura della foto a fuoco di un progetto, con una copia in cache per aprire la finestra in fretta. */
+    private fun bkProjectThumb(file: java.io.File): Bitmap? {
+        val dir = java.io.File(cacheDir, "prjthumb").also { it.mkdirs() }
+        val tf = java.io.File(dir, file.name + "_" + file.lastModified() + ".jpg")
+        if (tf.exists()) return BitmapFactory.decodeFile(tf.path)
+        var ori = 0
+        var fb: ByteArray? = null
+        try {
+            java.util.zip.ZipInputStream(file.inputStream().buffered()).use { z ->
+                var e = z.nextEntry
+                while (e != null && fb == null) {
+                    when (e.name) {
+                        "meta.json" -> ori = org.json.JSONObject(String(z.readBytes())).optInt("ori", 0)
+                        "focus.jpg" -> fb = z.readBytes()
+                    }
+                    e = z.nextEntry
+                }
+            }
+        } catch (e: Exception) { return null }
+        val b = fb ?: return null
+        val bm = makeThumb(b, ori) ?: return null
+        try { tf.outputStream().use { bm.compress(Bitmap.CompressFormat.JPEG, 80, it) } } catch (e: Exception) { }
+        return bm
+    }
+
+    /** Finestra Open project: solo le miniature della foto a fuoco; Browse files apre un progetto da un'altra cartella (es. Download). */
+    private fun bkProjectOpenWindow(): Boolean {
+        if ((bkStage != 0 && bkStage != 4) || (bkStage == 0 && busy)) { toast("Finish the current operation first"); return true }
         val files = bkProjectDir().listFiles { f -> f.name.endsWith(".bkp") }?.sortedByDescending { it.lastModified() } ?: emptyList()
-        if (files.isEmpty()) { toast("Nessun progetto salvato"); return true }
-        val names = files.map { it.name.removePrefix("bokeh_").removeSuffix(".bkp") }.toTypedArray()
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle("Apri progetto")
-            .setItems(names) { _, i -> bkLoadProject(files[i]) }.setNegativeButton("Annulla", null).show()
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
+        val scroll = android.widget.ScrollView(this).apply { addView(grid) }
+        val ex = java.util.concurrent.Executors.newSingleThreadExecutor()
+        var dlg: AlertDialog? = null
+        var row: LinearLayout? = null
+        files.forEachIndexed { idx, f ->
+            if (idx % 3 == 0) { row = LinearLayout(this); grid.addView(row) }
+            val iv = android.widget.ImageView(this).apply {
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(0xFF2C2C2E.toInt())
+                setOnClickListener { dlg?.dismiss(); bkOpenProject { f.inputStream() } }
+            }
+            row?.addView(iv, LinearLayout.LayoutParams(dp(96), dp(96)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
+            ex.execute { val bm = bkProjectThumb(f); if (bm != null) runOnUiThread { iv.setImageBitmap(bm) } }
+        }
+        if (files.isEmpty()) grid.addView(TextView(this).apply {
+            text = "No saved projects in the app.\nUse Browse files to open one, for example from Download/MacroCamera."
+            setTextColor(Color.WHITE); setPadding(dp(8), dp(16), dp(8), dp(16))
+        })
+        dlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle("Open project").setView(scroll)
+            .setNeutralButton("Browse files…") { _, _ -> bkBrowseProject() }
+            .setNegativeButton("Cancel", null).show()
+        dlg.setOnDismissListener { ex.shutdownNow() }
         return true
     }
 
-    private fun bkLoadProject(file: java.io.File) {
+    /** Sceglie un file .bkp da qualunque cartella: serve dopo una nuova installazione, quando i progetti dell'app sono spariti. */
+    @Suppress("DEPRECATION")
+    private fun bkBrowseProject() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+        try { startActivityForResult(i, 8) } catch (e: Exception) { toast("No file browser available") }
+    }
+
+    /** Apre un progetto; dal ritocco, se ci sono modifiche non salvate, chiede conferma. */
+    private fun bkOpenProject(src: () -> java.io.InputStream) {
+        if (bkStage == 4) {
+            val dirty = bkStrokes.isNotEmpty() && (bkSavedSig == null || bkSavedSig != bkSig())
+            val go = { bkReset(); busy = false; bkLoadProject(src) }
+            if (!dirty) go()
+            else AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setMessage("Discard the current edits and open the project?")
+                .setPositiveButton("Open") { _, _ -> go() }.setNegativeButton("Cancel", null).show()
+        } else bkLoadProject(src)
+    }
+
+    private fun bkLoadProject(src: () -> java.io.InputStream) {
         busy = true
-        toast("Apro il progetto…")
+        toast("Opening project…")
         Thread {
             try {
                 var meta: org.json.JSONObject? = null; var fb: ByteArray? = null; var gb: ByteArray? = null
-                java.util.zip.ZipInputStream(file.inputStream().buffered()).use { z ->
+                java.util.zip.ZipInputStream(src().buffered()).use { z ->
                     var e = z.nextEntry
                     while (e != null) {
                         when (e.name) { "meta.json" -> meta = org.json.JSONObject(String(z.readBytes())); "focus.jpg" -> fb = z.readBytes(); "bg.jpg" -> gb = z.readBytes() }
@@ -3443,6 +3535,11 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(rc: Int, res: Int, d: Intent?) {
         super.onActivityResult(rc, res, d)
+        if (rc == 8) {                                           // Browse files: progetto scelto da una cartella qualsiasi
+            val pu = d?.data
+            if (res == RESULT_OK && pu != null) bkOpenProject { contentResolver.openInputStream(pu)!! }
+            return
+        }
         if (rc != 7 || res != RESULT_OK) return
         val u = d?.data ?: return
         try {
