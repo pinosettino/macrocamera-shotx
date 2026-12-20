@@ -656,7 +656,7 @@ class MainActivity : Activity() {
     private var bkJob: BokehJob? = null
     private var bkTau = 2.0
     // parametri per livello, indice 0..6 = livello −2…4
-    private val bkLvB = doubleArrayOf(0.4, 0.25, 0.0, 0.25, 0.4, 0.55, 0.7)   // B: quanto è sfocato il livello (0..1); il livello 0 è sempre 0
+    private val bkLvB = doubleArrayOf(0.58, 0.44, 0.0, 0.44, 0.58, 0.70, 0.81)   // B: quanto è sfocato il livello (0..1); il livello 0 è sempre 0
     private val bkLvM = DoubleArray(7)                                         // M: morbidezza del bordo del livello verso quello dietro (0..1)
     private val bkPairLabels = arrayOf("−2/−1", "−1/0", "0/1", "1/2", "2/3", "3/4")
     private val bkLevelNames = arrayOf("−2", "−1", "0", "1", "2", "3", "4")
@@ -690,7 +690,7 @@ class MainActivity : Activity() {
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
     private var bkPair = 2                            // coppia di livelli in lavorazione: 0 = −2/−1, 1 = −1/0, 2 = 0/1, 3 = 1/2, 4 = 2/3, 5 = 3/4
-    private var bkTintMode = 1                        // velo delle maschere: 0 = verde, 1 = rosso, 2 = spento
+    private var bkTint = 0                           // colore della velatura delle maschere: 0 = rosso, 1 = verde, 2 = nessuna
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private var bkContour = false
@@ -1074,7 +1074,7 @@ class MainActivity : Activity() {
         bkMinusBtn = edBtn("").apply { bkSym(this, "−"); setOnClickListener { bkSetEraser(1) } }
         bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
-        bkTintBtn = edBtn("Colour").apply { setOnClickListener { bkTintMode = (bkTintMode + 1) % 3; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
+        bkTintBtn = edBtn("Colour").apply { setOnClickListener { bkTint = (bkTint + 1) % 3; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
         bkLightBtn = edBtn("Lights").apply {
             setOnClickListener {
                 bkLightMode = !bkLightMode
@@ -2505,7 +2505,7 @@ class MainActivity : Activity() {
             look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
             bkLevelsBtn.text = "Levels " + bkPairLabels[bkPair]
         }
-        look(bkTintBtn, true, when (bkTintMode) { 0 -> 0xE62E7D32.toInt(); 1 -> 0xE6C62828.toInt(); else -> 0xE6555555.toInt() })
+        look(bkTintBtn, bkTint != 2, if (bkTint == 1) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
@@ -2520,7 +2520,7 @@ class MainActivity : Activity() {
 
     /** Valori di partenza di B e M per ogni livello. */
     private fun bkDefaultLevelParams() {
-        val b = doubleArrayOf(0.4, 0.25, 0.0, 0.25, 0.4, 0.55, 0.7)
+        val b = doubleArrayOf(0.58, 0.44, 0.0, 0.44, 0.58, 0.70, 0.81)
         for (i in 0..6) { bkLvB[i] = b[i]; bkLvM[i] = 0.0 }
         if (::bkSliderLB.isInitialized) bkLevelUi()
     }
@@ -2530,7 +2530,9 @@ class MainActivity : Activity() {
         bkDefaultLevelParams()
         val b = p.optJSONArray("lvB"); val m = p.optJSONArray("lvM")
         if (b != null && b.length() == 7 && m != null && m.length() == 7) {
+            val curvaVecchia = p.optInt("v", 1) == 3             // fino alla versione 3 la sfocatura saliva come cursore^1,3: si converte per vederla uguale
             for (i in 0..6) { bkLvB[i] = b.getDouble(i); bkLvM[i] = m.getDouble(i) }
+            if (curvaVecchia) for (i in 0..6) bkLvB[i] = Math.pow(bkLvB[i].coerceIn(0.0, 1.0), 1.3 / 2.2)
         } else {
             val sc = p.optDouble("b", 0.6) / 0.6
             for (i in 0..6) bkLvB[i] = (bkLvB[i] * sc).coerceIn(0.0, 1.0)
@@ -2649,7 +2651,7 @@ class MainActivity : Activity() {
         val f = bkFocusBytes; val g = bkBgBytes
         if (f == null || g == null) { toast("Progetto non salvabile"); return }
         val meta = org.json.JSONObject().apply {
-            put("v", 3); put("ori", bkFocusOri); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
+            put("v", 4); put("ori", bkFocusOri); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
             put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
             put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
@@ -2888,7 +2890,7 @@ class MainActivity : Activity() {
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         val smart = Math.abs(c[0]) > 20f
-        val hdr = if (Math.abs(c[0]) in 21f..26f) 3 else 2
+        val hdr = if (Math.abs(c[0]) in 21f..25f) 3 else 2
         bkSmartBase = null
         if (c.size >= hdr + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
@@ -2972,15 +2974,14 @@ class MainActivity : Activity() {
         if (dirty != null) cv.clipRect(dirty)
         fun velo(col: Int) = Paint().apply { colorFilter = PorterDuffColorFilter(col, PorterDuff.Mode.SRC_IN) }
         fun tono(a: Int, forte: Boolean): Int {
-            val verde = bkTintMode == 0
-            val c = if (forte) (if (verde) Color.rgb(0, 110, 0) else Color.rgb(130, 0, 0))
-                    else (if (verde) Color.rgb(90, 255, 90) else Color.rgb(255, 90, 90))
+            val c = if (forte) (if (bkTint == 1) Color.rgb(0, 110, 0) else Color.rgb(130, 0, 0))
+                    else (if (bkTint == 1) Color.rgb(90, 255, 90) else Color.rgb(255, 90, 90))
             return (c and 0x00FFFFFF) or (a shl 24)
         }
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
         if (bkOrigView) return
         val lo = l[1]
-        if (bkTintMode != 2) {                            // velo spento: si vede solo la foto (e, se attivo, il Contour)
+        if (bkTint != 2) {                                       // velatura rossa o verde; con "nessuna" restano solo i contorni
             lo?.let { cv.drawBitmap(it, 0f, 0f, velo(tono(69, false))) }
             l[2]?.let { cv.drawBitmap(it, 0f, 0f, velo(if (lo == null) tono(77, false) else tono(97, true))) }
         }

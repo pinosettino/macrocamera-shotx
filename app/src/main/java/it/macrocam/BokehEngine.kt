@@ -37,13 +37,13 @@ import kotlin.math.sqrt
  *   job.renderFinal(tau, b)                     dopo OK -> JPEG a piena risoluzione, con EXIF copiato
  *   job.release()                               sempre, anche se si annulla
  *
- * Sette livelli (-2..4) composti a pittore dal più lontano al più vicino; ognuno copre con la sfumatura M tutti i livelli dietro di sé. La seconda foto serve solo
+ * Cinque livelli di sfocatura annidati (1 dentro lo sfondo, ognuno dentro il precedente). La seconda foto serve solo
  * all'allineamento: la sfocatura è calcolata dalla foto a fuoco.
  * Ritocchi: [±livello, raggio, u0, v0, ...] (+ aggiunge a quel livello, - toglie da quello e dai superiori);
  * [100 + livello] = RIEMPI (copia il livello inferiore).
  *
  * tau: tolleranza T (valore reale, consigliato 0.5..3.5, default 2.0)
- * lvB: cursore B di ognuno dei 7 livelli (-2..4), da 0 a 1 (0 = nessuna sfocatura; 1 = B_MAX_FRAC del lato lungo, risposta più dolce all'inizio)
+ * lvB: cursore B di ognuno dei 7 livelli (-2..4), da 0 a 1 (0 = nessuna sfocatura; 1 = B_MAX_FRAC del lato lungo, risposta dolce all'inizio, che cresce verso la fine)
  * lvM: cursore M di ogni livello (morbidezza del suo bordo verso il livello dietro)
  *
  * Tutte le dimensioni "in pixel" sono ricondotte a frazioni del lato lungo (LAVORO = 1000, LOW = 504,
@@ -70,6 +70,7 @@ private const val EDGE0_MAX = 8.0       // M0=1 -> sfumatura del contorno del so
 private const val EDGE_N_K = 2.0        // Mn=1 -> sigma del confine tra due livelli = 2 x la differenza di sigma dei due livelli (risposta quadratica)
 private const val STROKE_SOFT = 2.0     // sfumatura minima applicata al momento del tratto (antialias); la sfumatura vera si aggiunge dopo
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
+private const val B_CURVE = 2.2         // risposta del cursore B: sfocatura = B_MAX_FRAC * cursore^B_CURVE (poca all'inizio, cresce verso la fine)
 
 private const val NB = 4                // livelli dietro il fuoco (1..4); davanti ce ne sono 2 (-2 e -1)
 
@@ -106,6 +107,28 @@ private fun blurWide(src: Mat, dst: Mat, sigma: Double) {
         val bl = mat(); blur(sm, bl, sigma * f)
         Imgproc.resize(bl, dst, src.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
     }
+}
+
+/** Estende i valori noti nella zona ignota (known = 1 dove il valore è noto): stime a scale via via più strette, la più stretta vince dove è affidabile. */
+private fun fillMulti(src: Mat, known: Mat, scales: DoubleArray): Mat {
+    val out = Mat()
+    scoped {
+        val cur = mat(); src.copyTo(cur)
+        val num0 = mat(); Core.multiply(src, known, num0)
+        for (sc in scales) {
+            val den = mat(); blurWide(known, den, sc)
+            val num = mat(); blurWide(num0, num, sc)
+            val dd = mat(); Core.add(den, Scalar(1e-4), dd)
+            val est = mat(); Core.divide(num, dd, est)
+            val conf = mat(); den.convertTo(conf, CvType.CV_32F, 3.0, 0.0); clip(conf, 0.0, 1.0)
+            val diff = mat(); Core.subtract(est, cur, diff); Core.multiply(diff, conf, diff); Core.add(cur, diff, cur)
+        }
+        val unk = mat(); known.convertTo(unk, CvType.CV_32F, -1.0, 1.0)
+        val kn = mat(); Core.multiply(src, known, kn)
+        val cu = mat(); Core.multiply(cur, unk, cu)
+        Core.add(kn, cu, out)
+    }
+    return out
 }
 
 private fun clip(m: Mat, lo: Double, hi: Double) {
@@ -403,20 +426,17 @@ private class LvCache {
     val applied = ArrayList<FloatArray>()
 }
 
-/**
- * Livelli pronti per il rendering (tutte le mappe alla risoluzione di lavoro, bordi già sfumati).
- * al[i] = alpha del livello i-2 (i = 0..5 -> livelli -2..3): la sua regione sfumata col suo M. Il livello 4 è la base e non ha alpha.
- * Il rendering è "a pittore": si parte dal livello 4 e si stendono in ordine 3, 2, 1, 0, -1, -2, ognuno SOPRA tutto ciò che sta dietro,
- * quindi la sfumatura di un livello invade tutti i livelli con cui confina, non solo il successivo.
- */
+/** Livelli pronti per il rendering (tutte le mappe alla risoluzione di lavoro, bordi già sfumati). */
 private class Lv(
-    val bg1: Mat,           // maschera 0/1 sfumata: sfondo, sorgente delle sfocature e occlusione delle luci
-    val al: Array<Mat?>,    // alpha dei livelli -2..3 (indici 0..5); 0 e 1 sono null se non ci sono livelli davanti
-    val w1: Mat?,           // zona del solo livello -1 (bordo netto): da qui si prende il suo colore
-    val w2: Mat?,           // zona del livello -2
-    val fd: Mat?            // zona da ricostruire sotto i livelli davanti
+    val bg1: Mat,       // maschera 0/1 sfumata: sfondo, sorgente delle sfocature e occlusione delle luci
+    val scene: Mat,     // livello continuo 0..4 dei livelli dietro (somma delle maschere 0/1, 1/2, 2/3, 3/4)
+    val a1: Mat?,       // alpha del livello davanti -1, già sfocato col suo raggio (null se non ci sono livelli davanti)
+    val a2: Mat?,       // alpha del livello davanti -2
+    val w1: Mat?,       // zona del solo livello -1 (bordo netto): da qui si prende il suo colore
+    val w2: Mat?,       // zona del livello -2
+    val fd: Mat?        // zona da ricostruire sotto i livelli davanti
 ) {
-    fun release() { bg1.release(); al.forEach { it?.release() }; w1?.release(); w2?.release(); fd?.release() }
+    fun release() { bg1.release(); scene.release(); a1?.release(); a2?.release(); w1?.release(); w2?.release(); fd?.release() }
 }
 
 private class Frame(val aS: Mat) {
@@ -514,7 +534,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                     hit
                 }
             } else if (code == 411) {
-                val px = st[2] * W.toDouble(); val py = st[3] * H.toDouble(); val r2 = max(4.0 * lung / 2016.0, st[1] * lung)
+                val px = st[2] * W.toDouble(); val py = st[3] * H.toDouble(); val r2 = max(4.0, st[1] * lung)
                 out.add(doubleArrayOf(px, py, misuraRa(px, py, r2), r2))
             }
         }
@@ -531,7 +551,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             if (x1 - x0 >= 8 && y1 - y0 >= 8) {
                 val c8 = mat(); warpBand(fuoco, wm, 1.0, x0, y0, x1 - x0, y1 - y0, c8, Imgproc.INTER_LINEAR)
                 val g = mat(); Imgproc.cvtColor(c8, g, Imgproc.COLOR_BGR2GRAY)
-                val gb = mat(); Imgproc.GaussianBlur(g, gb, Size(0.0, 0.0), max(1.0, 1.5 * max(W, H) / 2016.0))
+                val gb = mat(); Imgproc.GaussianBlur(g, gb, Size(0.0, 0.0), 1.5)
                 val lx = (cx - x0).toInt().coerceIn(0, gb.cols() - 1); val ly = (cy - y0).toInt().coerceIn(0, gb.rows() - 1)
                 val rx = max(0, lx - 2); val ry = max(0, ly - 2)
                 val v0 = Core.mean(track(gb.submat(Rect(rx, ry, minOf(5, gb.cols() - rx), minOf(5, gb.rows() - ry))))).`val`[0]
@@ -630,7 +650,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         for ((idx, cc) in circles.withIndex()) {
             val sg = fr.ringSig?.getOrNull(idx) ?: 0.0
             val r2 = cc[3]                                       // raggio del disco nel secondo scatto: è la sorgente
-            if (sg < 0.5 || r2 > 0.258 * max(W, H)) continue      // 520 px su 2016
+            if (sg < 0.5 || r2 > 520) continue
             // Quando la sfocatura sintetica del livello uguaglia quella ottica del secondo scatto (sbS), k = 1 e il disco
             // resta com'è; con meno sfocatura si rimpicciolisce (nitido), con più si ingrandisce (più tenue).
             val sigRef = max(1.0, sbS / LOW * max(W, H))
@@ -669,7 +689,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 Imgproc.warpAffine(crop, warped, tm, Size(rw.toDouble(), rh.toDouble()),
                     if (k >= 1.0) Imgproc.INTER_CUBIC else Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
                 if (RING_SHARPEN > 0) {
-                    val soft = mat(); Imgproc.GaussianBlur(warped, soft, Size(0.0, 0.0), max(1.0, 0.6 * k) * max(1.0, max(W, H) / 2016.0))
+                    val soft = mat(); Imgproc.GaussianBlur(warped, soft, Size(0.0, 0.0), max(1.0, 0.6 * k))
                     val d = mat(); Core.subtract(warped, soft, d); Core.addWeighted(warped, 1.0, d, RING_SHARPEN, 0.0, warped)
                 }
                 val light = mat(); Core.subtract(warped, sub, light); Core.max(light, Scalar(0.0, 0.0, 0.0), light)
@@ -709,11 +729,9 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         scoped {
             val wbg0 = mat(); sampleBand(lv.bg1, ws, hs, 0, 0, ws, hs, wbg0)
             val fdL: Mat? = lv.fd?.let { val x = mat(); sampleBand(it, ws, hs, 0, 0, ws, hs, x); x }
-            if (fdL != null) {                                    // le zone dei livelli davanti non alimentano mai le sfocature dello sfondo
-                val inv = mat(); fdL.convertTo(inv, CvType.CV_32F, -1.0, 1.0); Core.multiply(wbg0, inv, wbg0)
-            }
-            // sorgente della sfocatura: solo lo sfondo, senza la fascia di bordo (dove il colore del soggetto sbava)
-            val wbg = mat(); Imgproc.erode(wbg0, wbg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
+            // sorgente della sfocatura: lo sfondo più la zona ricostruita sotto i livelli davanti, senza la fascia di bordo (dove il colore del soggetto sbava)
+            val wbgSrc = mat(); if (fdL != null) Core.max(wbg0, fdL, wbgSrc) else wbg0.copyTo(wbgSrc)
+            val wbg = mat(); Imgproc.erode(wbgSrc, wbg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
             // con gli anelli la sfocatura parte da una foto senza le luci originali (sostituite dallo sfondo attorno)
             val src: List<Mat> = if (anelli && circles.isNotEmpty()) {
                 val cl = fsLow.map { val x = mat(); it.copyTo(x); x }
@@ -743,38 +761,27 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 }
                 cl
             } else fsLow
+            // la scena dietro i livelli davanti: la foto con la zona degli oggetti davanti ricostruita dai pixel attorno (i livelli sfocati partono da qui)
+            var srcB: List<Mat> = src
+            if (lv.a1 != null && fdL != null) {
+                val known = mat(); fdL.convertTo(known, CvType.CV_32F, -1.0, 1.0)
+                val scales = doubleArrayOf(120.0, 50.0, 20.0, 8.0, 3.0)
+                for (c in 0..2) fr.behind.add(fillMulti(src[c], known, scales))
+                srcB = fr.behind
+            }
             for (n in 1..NB) {                                    // livelli dietro 1..4 (sl: sigma LOW dei 7 livelli -2..4)
                 val sg = max(1.8, sl[n + 2])
                 fr.sig[n] = sg * W / ws.toDouble()               // almeno 1,8 px: deve riempire la fascia esclusa
                 val d = mat(); blur(wbg, d, sg); val den = mat(); Core.add(d, Scalar(0.02), den)
                 for (c in 0..2) {
-                    val fw = mat(); Core.multiply(src[c], wbg, fw, 1.0, CvType.CV_32F)
+                    val fw = mat(); Core.multiply(srcB[c], wbg, fw, 1.0, CvType.CV_32F)
                     val fb = mat(); blur(fw, fb, sg)
-                    val fs = mat(); Core.addWeighted(fb, 1.0, src[c], 0.02, 0.0, fs)   // 2% della foto: niente buchi scuri dove mancano sorgenti
+                    val fs = mat(); Core.addWeighted(fb, 1.0, srcB[c], 0.02, 0.0, fs)   // 2% della foto: niente buchi scuri dove mancano sorgenti
                     val out = Mat(); Core.divide(fs, den, out); fr.mid.add(out)
                 }
             }
-            if (fdL != null) {
-                // 1) la foto ricostruita sotto i livelli davanti: i pixel noti si estendono nella zona ignota, dalla scala più larga alla più stretta
-                val known = mat(); fdL.convertTo(known, CvType.CV_32F, -1.0, 1.0)
-                val unk = mat(); known.convertTo(unk, CvType.CV_32F, -1.0, 1.0)
-                val scales = doubleArrayOf(120.0, 50.0, 20.0, 8.0, 3.0)
-                for (c in 0..2) {
-                    val cur = mat(); fsLow[c].copyTo(cur)
-                    val num0 = mat(); Core.multiply(fsLow[c], known, num0)
-                    for (sc in scales) {
-                        val den = mat(); blurWide(known, den, sc)
-                        val num = mat(); blurWide(num0, num, sc)
-                        val dd = mat(); Core.add(den, Scalar(1e-4), dd)
-                        val est = mat(); Core.divide(num, dd, est)
-                        val conf = mat(); den.convertTo(conf, CvType.CV_32F, 3.0, 0.0); clip(conf, 0.0, 1.0)
-                        val diff = mat(); Core.subtract(est, cur, diff); Core.multiply(diff, conf, diff); Core.add(cur, diff, cur)
-                    }
-                    val kn = mat(); Core.multiply(fsLow[c], known, kn)
-                    val cu = mat(); Core.multiply(cur, unk, cu)
-                    val res = Mat(); Core.add(kn, cu, res); fr.behind.add(res)
-                }
-                // 2) il colore sfocato dei due livelli davanti: solo i loro pixel, col raggio del livello (nessun colore preso dagli altri)
+            if (lv.a1 != null && fdL != null) {
+                // il colore sfocato dei due livelli davanti: solo i loro pixel, col raggio del livello (nessun colore preso dagli altri)
                 for (k in 1..2) {
                     val sgm = sl[if (k == 1) 1 else 0]            // raggio del livello -1 / -2
                     fr.tF[k] = sgm.coerceIn(0.0, 1.0)
@@ -801,12 +808,15 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             val fb = mat(); warpBand(fuoco, wm, 1.0, x0, y0, bandW, bandH, fb, Imgproc.INTER_LANCZOS4)
             val fch = ArrayList<Mat>(); Core.split(fb, fch); fch.forEach { track(it) }
             fun banda(src: Mat): Mat { val x = mat(); sampleBand(src, W, H, x0, y0, bandW, bandH, x); return x }
-            // Composizione a pittore: base = livello 4; poi 3, 2, 1 e 0 (nitido), ognuno sopra ciò che sta dietro con la propria alpha
-            // (la sua regione sfumata da M). Così il bordo di un livello sfuma su TUTTI i livelli che gli stanno dietro.
-            fun over(acc: Mat, col: Mat, al: Mat) {
-                val d = mat(); Core.subtract(col, acc, d); Core.multiply(d, al, d); Core.add(acc, d, acc)
+            // Livello continuo L dei livelli dietro (0 = nitido ... 3 = sfocatura massima). Il peso di ogni livello è una "tenda"
+            // centrata sul suo numero (somma sempre 1): con confini condivisi la transizione attraversa i livelli intermedi.
+            val lev = banda(lv.scene)
+            val w = Array(NB + 1) { n ->
+                val d = mat()
+                Core.absdiff(lev, Scalar(n.toDouble()), d)
+                d.convertTo(d, CvType.CV_32F, -1.0, 1.0)
+                clip(d, 0.0, 1.0); d
             }
-            val aL = Array(NB) { n -> banda(lv.al[n + 2]!!) }                 // alpha dei livelli 0..3
             val bg1 = banda(lv.bg1)
             val fdB: Mat? = lv.fd?.let { banda(it) }
             val inv: Mat? = fdB?.let { val x = mat(); it.convertTo(x, CvType.CV_32F, -1.0, 1.0); x }
@@ -820,16 +830,18 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                     val t1 = mat(); Core.multiply(f32, inv, t1); val t2 = mat(); Core.multiply(b, fdB, t2)
                     val sm = mat(); Core.add(t1, t2, sm); s0 = sm
                 }
-                val acc = banda(fr.mid[(NB - 1) * 3 + c])                     // livello 4 ovunque
-                for (n in NB - 1 downTo 1) over(acc, banda(fr.mid[(n - 1) * 3 + c]), aL[n])
-                over(acc, s0, aL[0])                                          // livello 0
+                val acc = mat(); Core.multiply(s0, w[0], acc)
+                for (n in 1..NB) {
+                    val b = banda(fr.mid[(n - 1) * 3 + c])
+                    val t = mat(); Core.multiply(b, w[n], t); Core.add(acc, t, acc)
+                }
                 accs.add(acc)
             }
             if (anelli && circles.isNotEmpty()) aggiungiAnelli(accs, fr, bg1, x0, y0, bandW, bandH)
             // livelli davanti, dal più lontano (-1) al più vicino (-2): ognuno si sovrappone con la propria sagoma sfocata
-            if (lv.al[0] != null && lv.al[1] != null && fr.frontCol.size == 6) {
+            if (lv.a1 != null && lv.a2 != null && fr.frontCol.size == 6) {
                 for (k in 1..2) {
-                    val a = banda(lv.al[if (k == 1) 1 else 0]!!)
+                    val a = banda(if (k == 1) lv.a1 else lv.a2)
                     val t = fr.tF[k]
                     for (c in 0..2) {
                         var col: Mat = f32s[c]
@@ -977,44 +989,44 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
      */
     private fun ammorbidisci(raw: List<Mat>, lm: DoubleArray, sl: DoubleArray): Lv {
         val kL = LAVORO / LOW
-        // sigma effettiva (px di lavoro) dei 7 livelli -2..4, con le stesse regole di build()
-        val eff = DoubleArray(7) { i -> (if (i >= 3) max(1.8, sl[i]) else sl[i]) * kL }
-        // Larghezza (sigma) con cui il bordo del livello di indice i copre i livelli dietro: M^2 per la massima differenza di sfocatura
-        // con uno qualsiasi dei livelli più lontani (non solo il successivo).
-        fun mSigma(i: Int): Double {
-            val v = lm[i].coerceIn(0.0, 1.0)
-            var dmax = 0.0
-            for (j in i + 1..6) dmax = max(dmax, abs(eff[i] - eff[j]))
-            return EDGE_N_K * v * v * dmax
+        val sb = DoubleArray(NB + 1)                                      // sigma dei livelli 1..4 in px di lavoro (stessa regola di build())
+        for (n in 1..NB) sb[n] = max(1.8, sl[n + 2]) * kL
+        val soft = ArrayList<Mat>()
+        for (j in 0 until NB) {                                           // maschere 2..5 = confini 0/1, 1/2, 2/3, 3/4
+            val d = Mat()
+            val v = lm[2 + j].coerceIn(0.0, 1.0)                          // M del livello j
+            if (j == 0) {
+                val tot = edge0Sigma(v)
+                blurWide(raw[2], d, Math.sqrt(max(0.0, tot * tot - 1.0)))   // alphaGrab ha già sfumato di 1 px
+            } else {
+                val tot = max(1.0, EDGE_N_K * v * v * (sb[j + 1] - sb[j]))
+                blurWide(raw[2 + j], d, tot)
+            }
+            clip(d, 0.0, 1.0)
+            if (j > 0) Core.min(d, soft[j - 1], d)
+            soft.add(d)
         }
-        val al = arrayOfNulls<Mat>(6)
-        // livello 0 (contorno del soggetto): sigma assoluta, alphaGrab ha già sfumato di 1 px
-        val bg1 = Mat()
-        run {
-            val tot = edge0Sigma(lm[2].coerceIn(0.0, 1.0))
-            blurWide(raw[2], bg1, Math.sqrt(max(0.0, tot * tot - 1.0))); clip(bg1, 0.0, 1.0)
-            val a0 = Mat(); bg1.convertTo(a0, CvType.CV_32F, -1.0, 1.0); al[2] = a0
-        }
-        // livelli 1, 2, 3 (indici 3..5): alpha = 1 - (regione dei livelli più lontani sfumata)
-        for (i in 3..5) {
-            val d = Mat(); blurWide(raw[i], d, max(1.0, mSigma(i))); clip(d, 0.0, 1.0)
-            val a = Mat(); d.convertTo(a, CvType.CV_32F, -1.0, 1.0); d.release(); al[i] = a
-        }
+        val scene = Mat(); soft[0].copyTo(scene)
+        for (j in 1 until NB) Core.add(scene, soft[j], scene)
+        val bg1 = soft[0]
+        for (j in 1 until NB) soft[j].release()
         val haDavanti = Core.minMaxLoc(raw[0]).minVal < 0.5 || Core.minMaxLoc(raw[1]).minVal < 0.5
-        if (!haDavanti) return Lv(bg1, al, null, null, null)
-        // livelli davanti: la sagoma si sfuma con il RAGGIO del livello (il bordo di un oggetto sfocato è sfocato) più la parte M
-        val s1 = max(1.0, Math.hypot(sl[1] * kL, mSigma(1)))
-        val s2 = max(1.0, Math.hypot(sl[0] * kL, mSigma(0)))
+        if (!haDavanti) return Lv(bg1, scene, null, null, null, null, null)
+        val s1 = max(1.0, Math.hypot(sl[1] * kL, EDGE0_MAX * lm[1].coerceIn(0.0, 1.0).let { it * it }))
+        val s2 = max(1.0, Math.hypot(sl[0] * kL, EDGE0_MAX * lm[0].coerceIn(0.0, 1.0).let { it * it }))
         val w2 = Mat(); raw[0].convertTo(w2, CvType.CV_32F, -1.0, 1.0)     // livello -2: ciò che è scontornato dalla maschera 0
         val f1u = Mat(); raw[1].convertTo(f1u, CvType.CV_32F, -1.0, 1.0)   // tutto ciò che sta davanti al livello 0 (-1 e -2)
         val w1 = Mat(); Core.subtract(f1u, w2, w1); clip(w1, 0.0, 1.0)     // solo il livello -1 (senza gli oggetti del -2)
         val a1 = Mat(); blurWide(w1, a1, s1); clip(a1, 0.0, 1.0)           // il livello -1 non ridisegna gli oggetti del -2: sotto il loro bordo c'è la scena
         val a2 = Mat(); blurWide(w2, a2, s2); clip(a2, 0.0, 1.0)
-        al[1] = a1; al[0] = a2
         val dil = Mat(); Imgproc.dilate(f1u, dil, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0)))
         val fd = Mat(); blurWide(dil, fd, 2.5); clip(fd, 0.0, 1.0)
         dil.release(); f1u.release()
-        return Lv(bg1, al, w1, w2, fd)
+        // dietro gli oggetti davanti il livello della scena non ha salti sul loro contorno: si estende dall'esterno, così il bordo sfocato si fonde con ogni livello
+        val known = Mat(); fd.convertTo(known, CvType.CV_32F, -1.0, 1.0)
+        val sceneExt = fillMulti(scene, known, doubleArrayOf(240.0, 100.0, 40.0, 16.0, 6.0))
+        known.release(); scene.release()
+        return Lv(bg1, sceneExt, a1, a2, w1, w2, fd)
     }
 
     /** Maschera della coppia precedente, entro cui il pennello resta (-1 per la prima coppia). */
@@ -1213,7 +1225,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     private fun extraFrac(b: Double): Double {
         val c = b.coerceIn(0.0, 1.0)
-        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, 1.3)
+        return if (c <= 0.0) 0.0 else B_MAX_FRAC * Math.pow(c, B_CURVE)
     }
 
     /** Messaggio del secchiello andato a vuoto (l'Activity lo mostra e lo azzera). */
