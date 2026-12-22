@@ -658,19 +658,17 @@ class MainActivity : Activity() {
     // parametri per livello, indice 0..6 = livello −2…4
     private val bkLvB = doubleArrayOf(0.58, 0.44, 0.0, 0.44, 0.58, 0.70, 0.81)   // B: quanto è sfocato il livello (0..1); il livello 0 è sempre 0
     private val bkLvM = DoubleArray(7)                                         // M: morbidezza del bordo del livello verso quello dietro (0..1)
-    private val bkPairLabels = arrayOf("−2/−1", "−1/0", "0/1", "1/2", "2/3", "3/4")
     private val bkLevelNames = arrayOf("−2", "−1", "0", "1", "2", "3", "4")
     private val bkLevelBtns = ArrayList<TextView>()
     private lateinit var bkLevelsBtn: TextView
     private lateinit var bkLevelsBox: LinearLayout
     private lateinit var bkLvTopRows: LinearLayout
     private lateinit var bkLvTitle: TextView
-    private lateinit var bkLvPrevBtn: TextView
     private lateinit var bkSliderLB: BokehSlider
     private lateinit var bkSliderLM: BokehSlider
-    private var bkSelLevel = 2                        // livello i cui cursori sono mostrati (indice 0..6)
+    private var bkLvShown = -1                        // livello i cui cursori sono mostrati ora nella finestra
+    private var bkLvToastT = 0L
     private var bkLevelsOpen = false                  // finestra Levels aperta
-    private var bkLvCollapsed = false                 // con l'anteprima aperta restano solo i cursori
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge maschera), 3 = livello di sfocatura
     private var bkBrushSize = 1                       // 0 = S, 1 = M, 2 = L
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
@@ -689,7 +687,7 @@ class MainActivity : Activity() {
     private var bkMoved = false                       // il dito si è mosso abbastanza da disegnare
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
-    private var bkPair = 2                            // coppia di livelli in lavorazione: 0 = −2/−1, 1 = −1/0, 2 = 0/1, 3 = 1/2, 4 = 2/3, 5 = 3/4
+    private var bkPair = 2                            // livello in vista (indice 0..6 = livello −2…4); il 6 è lo sfondo: nessuna maschera
     private var bkTint = 0                           // colore della velatura delle maschere: 0 = rosso, 1 = verde, 2 = nessuna
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
@@ -716,7 +714,6 @@ class MainActivity : Activity() {
     private var bkLast: FloatArray? = null
     private var bkStale = false
     private var bkFocusUri: Uri? = null               // foto a fuoco già messa in salvo uscendo dall'app
-    private val bkPairBtns = ArrayList<TextView>()
     private lateinit var bkPeekBtn: LinearLayout
     private val bkStrokes = ArrayList<FloatArray>()   // tratti conclusi: [raggio, u0, v0, u1, v1, ...]
     private var bkCur: ArrayList<Float>? = null       // tratto in corso
@@ -1094,38 +1091,42 @@ class MainActivity : Activity() {
         val redoBtn = edBtn("→").apply { textSize = 20f; setOnClickListener { bkStep(bkRedo, bkStrokes) } }
         // due righe: in alto Levels e gli strumenti di selezione, sotto le gomme
         bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        bkPairBtns.clear()
-        for (i in 0..5) bkPairBtns.add(edBtn(bkPairLabels[i]).apply {
-            textSize = 11f; setOnClickListener { bkPair = i; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
-        })
         bkLevelBtns.clear()
         for (i in 0..6) bkLevelBtns.add(edBtn(bkLevelNames[i]).apply {
-            textSize = 15f; setOnClickListener { bkSelLevel = i; bkLevelUi(); bkApplyEditUi() }
+            textSize = 15f; setOnClickListener { bkSetLevel(i) }
         })
         bkLevelsBtn = edBtn("Levels").apply { textSize = 11f; maxLines = 1; setOnClickListener { bkLevelsToggle() } }
-        // finestra Levels: in alto le coppie, sotto i singoli livelli, poi i due cursori del livello scelto e l'icona dell'anteprima
-        bkSliderLB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkSetLevelB(bkSelLevel, v.toDouble()) } }
-        bkSliderLM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkLvM[bkSelLevel] = v.toDouble(); bkRefreshSoon() } }
+        // finestra Levels (si sposta trascinando la maniglia, sparisce toccando fuori): i livelli, poi i cursori B e M del livello in vista
+        bkSliderLB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkSetLevelB(bkPair, v.toDouble()) } }
+        bkSliderLM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkLvM[bkPair] = v.toDouble(); bkRefreshSoon() } }
         bkLvTitle = TextView(this).apply { setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER }
-        bkLvPrevBtn = edBtn("Preview").apply { textSize = 8f; setPadding(0, 0, 0, 0); setOnClickListener { bkLevelsPreview() } }
-        bkLvTopRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        for (rowBtns in listOf<List<TextView>>(bkPairBtns, bkLevelBtns)) {
-            val row = LinearLayout(this)
-            rowBtns.forEach { b ->
-                b.setPadding(dp(1), dp(1), dp(1), dp(1))
-                row.addView(b, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(4) })
+        val grip = TextView(this).apply {
+            text = "::   drag to move   ::"; setTextColor(0xFFAAAAAA.toInt()); textSize = 11f; gravity = Gravity.CENTER
+            var gx = 0f; var gy = 0f
+            setOnTouchListener { _, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { gx = e.rawX - bkLevelsBox.translationX; gy = e.rawY - bkLevelsBox.translationY }
+                    MotionEvent.ACTION_MOVE -> { bkLevelsBox.translationX = e.rawX - gx; bkLevelsBox.translationY = e.rawY - gy }
+                }
+                true
             }
-            bkLvTopRows.addView(row, LinearLayout.LayoutParams(MP, WC))
         }
+        bkLvTopRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val lvRow = LinearLayout(this)
+        bkLevelBtns.forEach { b ->
+            b.setPadding(dp(1), dp(1), dp(1), dp(1))
+            lvRow.addView(b, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(2) })
+        }
+        bkLvTopRows.addView(lvRow, LinearLayout.LayoutParams(MP, WC))
         val slRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         slRow.addView(bkLvTitle, LinearLayout.LayoutParams(dp(40), dp(52)))
         slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(52), 1f))
         slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(52), 1f))
-        slRow.addView(bkLvPrevBtn, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginStart = dp(4) })
         bkLevelsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(4), dp(2), dp(4), dp(4))
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC1C1C1E.toInt()) }
         }
+        bkLevelsBox.addView(grip, LinearLayout.LayoutParams(MP, dp(26)))
         bkLevelsBox.addView(bkLvTopRows, LinearLayout.LayoutParams(MP, WC))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
         bkBox.addView(bkLevelsBox, 0, LinearLayout.LayoutParams(MP, WC))
@@ -2430,7 +2431,7 @@ class MainActivity : Activity() {
     }
 
     // ---- ritocco a mano della maschera: gomma meno (cancella) e gomma più (aggiunge), con zoom a pizzico ----
-    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 2; bkOpen = 0; bkMode = 0; bkLevelsOpen = false; bkLvCollapsed = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
+    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 2; bkOpen = 0; bkMode = 0; bkLevelsOpen = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
 
     private fun bkStrokesSnapshot(): List<FloatArray> {
         val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
@@ -2491,26 +2492,24 @@ class MainActivity : Activity() {
         val on = bkStage == 4
         bkTopBox.visibility = if (on) View.INVISIBLE else View.VISIBLE
         bkEdBar.visibility = if (on) View.VISIBLE else View.GONE
-        bkBox.visibility = if (on && bkEraserMode == 0 && (bkLevelsOpen || bkRings)) View.VISIBLE else View.GONE
+        bkBox.visibility = if (on && (bkLevelsOpen || (bkEraserMode == 0 && bkRings))) View.VISIBLE else View.GONE
         fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie maschera
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
-        bkPairBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
         look(bkLightBtn, bkLightMode, 0xE62E7D32.toInt())
         if (::bkLevelsBox.isInitialized) {
             bkLevelsBox.visibility = if (bkLevelsOpen) View.VISIBLE else View.GONE
-            bkLvTopRows.visibility = if (bkLvCollapsed) View.GONE else View.VISIBLE
-            bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkSelLevel, 0xE61565C0.toInt()) }
-            look(bkLvPrevBtn, bkOpen != 0, 0xE6EF6C00.toInt())
+            bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
             look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
-            bkLevelsBtn.text = "Levels " + bkPairLabels[bkPair]
+            bkLevelsBtn.text = "Levels " + bkLevelNames[bkPair]
+            if (bkLevelsOpen && bkLvShown != bkPair) bkLevelUi()
         }
         look(bkTintBtn, bkTint != 2, if (bkTint == 1) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
         bkSmartBox.visibility = if (bkSmart && bkEraserMode != 0 && !bkLightMode) View.VISIBLE else View.GONE
-        if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings) View.VISIBLE else View.GONE
+        if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings && bkEraserMode == 0) View.VISIBLE else View.GONE
         bkPeekLook()
         bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
         bkSizeLook()
@@ -2558,9 +2557,10 @@ class MainActivity : Activity() {
         bkRefreshSoon()
     }
 
-    /** Mostra nella finestra Levels i due cursori del livello scelto (il livello 0 non ha B, il 4 non ha M). */
+    /** Mostra nella finestra Levels i due cursori del livello in vista (il livello 0 non ha B, il 4 non ha M). */
     private fun bkLevelUi() {
-        val i = bkSelLevel
+        val i = bkPair
+        bkLvShown = i
         bkLvTitle.text = bkLevelNames[i]
         bkSliderLB.visibility = if (i == 2) View.INVISIBLE else View.VISIBLE
         bkSliderLM.visibility = if (i == 6) View.INVISIBLE else View.VISIBLE
@@ -2569,19 +2569,31 @@ class MainActivity : Activity() {
         bkSliderLM.f = bkLvM[i].toFloat(); bkSliderLM.invalidate()
     }
 
+    /** Sceglie il livello in vista: ne mostra la maschera (parte da quella già costruita) e i suoi cursori. */
+    private fun bkSetLevel(i: Int) {
+        if (bkStage != 4) return
+        bkPair = i; bkLightMode = false
+        bkClosePreview(); bkApplyEditUi(); bkRequestPreview()
+    }
+
     private fun bkLevelsToggle() {
         if (bkStage != 4) return
         bkLevelsOpen = !bkLevelsOpen
-        bkLvCollapsed = false
-        if (bkLevelsOpen) { bkEraserMode = 0; bkLevelUi() }
+        if (bkLevelsOpen) { bkLvShown = -1; bkLevelUi() }
         bkApplyEditUi()
     }
 
-    /** Icona anteprima della finestra Levels: mostra il risultato lasciando solo i cursori, così si vede l'effetto mentre si regola. */
-    private fun bkLevelsPreview() {
-        if (bkStage != 4) return
-        if (bkOpen == 0) { bkLvCollapsed = true; bkTogglePreview(1) } else { bkClosePreview(); bkLvCollapsed = false }
-        bkApplyEditUi()
+    /** Un tocco fuori dalla finestra Levels la fa sparire. */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && bkLevelsOpen && ::bkLevelsBox.isInitialized && bkLevelsBox.visibility == View.VISIBLE) {
+            val a = IntArray(2); bkLevelsBox.getLocationOnScreen(a)
+            val b = IntArray(2); bkLevelsBtn.getLocationOnScreen(b)
+            val x = ev.rawX.toInt(); val y = ev.rawY.toInt()
+            val dentro = android.graphics.Rect(a[0], a[1], a[0] + bkLevelsBox.width, a[1] + bkLevelsBox.height).contains(x, y) ||
+                android.graphics.Rect(b[0], b[1], b[0] + bkLevelsBtn.width, b[1] + bkLevelsBtn.height).contains(x, y)
+            if (!dentro) { bkLevelsOpen = false; bkApplyEditUi() }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     /** Pulsante a due righe: segno grande sopra, scritta piccola sotto. */
@@ -2651,7 +2663,7 @@ class MainActivity : Activity() {
         val f = bkFocusBytes; val g = bkBgBytes
         if (f == null || g == null) { toast("Progetto non salvabile"); return }
         val meta = org.json.JSONObject().apply {
-            put("v", 4); put("ori", bkFocusOri); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
+            put("v", 5); put("ori", bkFocusOri); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
             put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
             put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
@@ -2794,23 +2806,6 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    /** Ritocco di un progetto con 5 livelli dietro -> nuovo ordine delle coppie (null se riguardava livelli che non esistono più). */
-    private fun bkRemapOldStroke(st: FloatArray): FloatArray? {
-        val code = st[0].toInt()
-        if (code == 200 || code in 410..411) return st
-        if (code in 300..304) {
-            val np = code - 300 + 2
-            if (np > 5) return null
-            return st.clone().also { it[0] = (300 + np).toFloat() }
-        }
-        if (code > 100) return null                            // vecchio RIEMPI globale
-        val a = Math.abs(code); val smart = a in 21..25
-        val np = (if (smart) a - 20 else a) - 1 + 2
-        if (np > 5) return null
-        val nc = (if (code < 0) -1 else 1) * (np + 1 + (if (smart) 20 else 0))
-        return st.clone().also { it[0] = nc.toFloat() }
-    }
-
     /** Dopo l'elaborazione, rimette impostazioni e ritocchi del progetto aperto. */
     private fun bkApplyPending() {
         val p = bkPending ?: return
@@ -2822,16 +2817,14 @@ class MainActivity : Activity() {
             bkRingTol = p.optDouble("ringTol", 0.3).toFloat(); bkSliderR.f = bkRingTol
             bkSmartTolF = p.optDouble("smartTol", 0.38).toFloat(); bkSmartBandF = p.optDouble("smartBand", 0.2).toFloat()
             val arr = p.optJSONArray("strokes")
-            val vecchio = p.optInt("v", 1) < 2                  // prima c'erano 5 livelli dietro: le coppie 0–1, 1–2, 2–3 diventano 0/1, 1/2, 2/3
+            val vecchio = p.optInt("v", 1) < 5                  // dalla versione 5 ogni livello ha la propria maschera: i vecchi ritocchi non sono compatibili
             var scartati = 0
             for (i in 0 until (arr?.length() ?: 0)) {
                 val a = arr!!.getJSONArray(i)
                 val st = FloatArray(a.length()) { a.getDouble(it).toFloat() }
-                if (!vecchio) { bkStrokes.add(st); continue }
-                val r = bkRemapOldStroke(st)
-                if (r == null) scartati++ else bkStrokes.add(r)
+                if (vecchio && st[0].toInt() !in 410..411) scartati++ else bkStrokes.add(st)       // restano solo le luci
             }
-            if (scartati > 0) toast("Progetto di versione precedente: $scartati ritocchi dei livelli 4–5 non sono più validi")
+            if (scartati > 0) toast("Project from an older version: the level retouches were skipped (they work differently now)")
         } catch (e: Exception) { toast("Progetto: alcune impostazioni non lette") }
     }
 
@@ -2846,6 +2839,7 @@ class MainActivity : Activity() {
 
     private fun bkFillAt(x: Float, y: Float) {
         if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
+        if (bkPair > 5) { toast("Level 4 is the background: it has no mask"); return }
         val p = bkViewToMask(x, y) ?: run { toast("Tocco fuori dall'immagine"); return }
         bkStrokes.add(floatArrayOf(300f + bkPair, p[0], p[1])); bkRedo.clear()
         bkPeekLook()
@@ -2874,6 +2868,11 @@ class MainActivity : Activity() {
         val p = bkViewToMask(x, y) ?: return
         var cur = bkCur
         if (cur == null) {
+            if (!bkLightMode && bkPair > 5) {
+                val t = System.currentTimeMillis()
+                if (t - bkLvToastT > 1500) { bkLvToastT = t; toast("Level 4 is the background: it has no mask") }
+                return
+            }
             cur = ArrayList()
             if (bkLightMode) cur.add(if (bkEraserMode == 2) 411f else 410f)      // luci: + ne aggiunge una, − toglie quelle sotto il pennello
             else cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1 + (if (bkSmart) 20 else 0))).toFloat())
@@ -2890,7 +2889,7 @@ class MainActivity : Activity() {
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         val smart = Math.abs(c[0]) > 20f
-        val hdr = if (Math.abs(c[0]) in 21f..25f) 3 else 2
+        val hdr = if (Math.abs(c[0]) in 21f..26f) 3 else 2
         bkSmartBase = null
         if (c.size >= hdr + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
@@ -2918,8 +2917,8 @@ class MainActivity : Activity() {
         if (add) cv.saveLayer(box, null) else pen.xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
         cv.drawLine(a[0], a[1], x, y, pen)
         cv.drawCircle(x, y, r, pen)
-        if (add) {                                    // mai fuori dal livello inferiore
-            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }) }
+        if (add) {                                    // mai sull'area dei livelli precedenti (grigia)
+            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }) }
             cv.restore()
         }
         bkLast = floatArrayOf(x, y)
@@ -2958,7 +2957,7 @@ class MainActivity : Activity() {
         if (bkEraserMode == 2) {
             cv.saveLayer(RectF(x, y, x + patch.w, y + patch.h), null)
             cv.drawBitmap(pb, x, y, null)
-            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }) }     // mai fuori dal livello inferiore
+            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }) }     // mai sull'area dei livelli precedenti
             cv.restore()
         } else cv.drawBitmap(pb, x, y, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) })
         pb.recycle()
@@ -2981,9 +2980,14 @@ class MainActivity : Activity() {
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
         if (bkOrigView) return
         val lo = l[1]
-        if (bkTint != 2) {                                       // velatura rossa o verde; con "nessuna" restano solo i contorni
-            lo?.let { cv.drawBitmap(it, 0f, 0f, velo(tono(69, false))) }
-            l[2]?.let { cv.drawBitmap(it, 0f, 0f, velo(if (lo == null) tono(77, false) else tono(97, true))) }
+        lo?.let { cv.drawBitmap(it, 0f, 0f, velo(Color.argb(150, 105, 105, 105))) }          // area dei livelli precedenti: ingrigita
+        if (bkTint != 2) {                                       // il resto (lo sfondo dell'ultimo livello) velato di rosso o verde; con "nessuna" niente
+            cv.saveLayer(dirty, null)
+            cv.drawColor(tono(77, false))
+            val fuori = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
+            lo?.let { cv.drawBitmap(it, 0f, 0f, fuori) }
+            l[2]?.let { cv.drawBitmap(it, 0f, 0f, fuori) }       // la maschera del livello in vista resta trasparente
+            cv.restore()
         }
         if (bkContour) {
             // bordo = sagoma spostata di 2 px nelle quattro direzioni, meno la sagoma stessa
