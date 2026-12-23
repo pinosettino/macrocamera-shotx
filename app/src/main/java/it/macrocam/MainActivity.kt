@@ -920,7 +920,14 @@ class MainActivity : Activity() {
         hdr.addView(gear, LinearLayout.LayoutParams(dp(34), dp(40)))
         val isoLbl = chip("ISO:").apply { setPadding(dp(2), dp(8), dp(4), dp(8)) }
         topChips.add(isoLbl)
-        hdr.addView(isoLbl, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(10) })
+        val projP = chip("P").apply {
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(0x44FFFFFF) }
+            setOnClickListener { bkProjectOpenWindow() }                 // apre un progetto salvato, senza scattare una foto bokeh
+        }
+        topChips.add(projP)
+        hdr.addView(projP, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(6) })
+        hdr.addView(isoLbl, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(8) })
         for (i in intArrayOf(50, 100, 200, 400, 0)) {
             val t = chip(if (i == 0) "AUTO" else "$i").apply { tag = i; setOnClickListener { setIso(i) } }
             isoBtns.add(t)
@@ -2184,7 +2191,7 @@ class MainActivity : Activity() {
         img.close()
         when (bkStage) {
             1 -> { bkFocusBytes = bytes; bkFocusOri = lastJpegOri; bkStage = 2; bkStartSecond() }
-            2 -> { bkBgBytes = bytes; bkPrepare() }
+            2 -> { bkBgBytes = bytes; bkAutoSaveShot() }
             else -> finishSave(bytes, lastJpegOri)
         }
     }
@@ -2507,7 +2514,7 @@ class MainActivity : Activity() {
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
         look(bkLightBtn, bkLightMode, 0xE62E7D32.toInt())
         if (::bkLevelsBox.isInitialized) {
-            bkLevelsBox.visibility = if (on && bkLevelsOpen) View.VISIBLE else View.GONE
+            bkLevelsBox.visibility = if (on && bkLevelsOpen && !bkOrigView) View.VISIBLE else View.GONE      // con ORIG premuto sparisce, poi riappare
             bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
             look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
             bkLevelsBtn.text = "Levels " + bkLevelNames[bkPair]
@@ -2608,7 +2615,7 @@ class MainActivity : Activity() {
         }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && bkLevelsOpen && ::bkLevelsBox.isInitialized && bkLevelsBox.visibility == View.VISIBLE) {
             val x = ev.rawX.toInt(); val y = ev.rawY.toInt()
-            if (!bkHit(bkLevelsBox, x, y) && !bkHit(bkLevelsBtn, x, y)) {
+            if (!bkHit(bkLevelsBox, x, y) && !bkHit(bkLevelsBtn, x, y) && !bkHit(bkPeekBtn, x, y)) {     // Preview e ORIG non la chiudono
                 bkLevelsOpen = false; bkApplyEditUi()
                 if (::bkView.isInitialized && bkHit(bkView, x, y) && !bkHit(bkPeekBtn, x, y) && !bkHit(bkBox, x, y)) { bkSwallow = true; return true }
             }
@@ -2617,7 +2624,7 @@ class MainActivity : Activity() {
     }
 
     /** Pulsante a due righe: segno grande sopra, scritta piccola sotto. */
-    private fun bkSym(t: TextView, mark: String, label: String = "Eraser") {
+    private fun bkSym(t: TextView, mark: String, label: String = "Mask") {
         val sp = android.text.SpannableString("$mark\n$label")
         sp.setSpan(android.text.style.RelativeSizeSpan(2.1f), 0, mark.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         sp.setSpan(android.text.style.RelativeSizeSpan(0.62f), mark.length + 1, sp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -2682,11 +2689,16 @@ class MainActivity : Activity() {
         if (bkStage != 4) return
         val f = bkFocusBytes; val g = bkBgBytes
         if (f == null || g == null) { toast("Progetto non salvabile"); return }
+        bkWriteProject(f, g, bkFocusOri, bkStrokes.toList())
+    }
+
+    /** Scrive il progetto (le due foto, le impostazioni e i ritocchi) nell'app e, se possibile, anche in Download/MacroCamera. */
+    private fun bkWriteProject(f: ByteArray, g: ByteArray, ori: Int, strokes: List<FloatArray>) {
         val meta = org.json.JSONObject().apply {
-            put("v", 5); put("ori", bkFocusOri); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
+            put("v", 5); put("ori", ori); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
             put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
-            put("strokes", org.json.JSONArray().apply { bkStrokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
+            put("strokes", org.json.JSONArray().apply { strokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
         }
         toast("Saving project…")
         Thread {
@@ -2702,6 +2714,17 @@ class MainActivity : Activity() {
                 ui.post { toast(if (shared) "Project saved: $name (copy in Download/MacroCamera)" else "Project saved: $name") }
             } catch (e: Exception) { ui.post { toast("Progetto non salvato: ${e.message}") } }
         }.start()
+    }
+
+    /** Dopo il secondo scatto il progetto si salva subito, senza elaborare le foto, e l'app è pronta per un altro scatto: si elabora aprendo il progetto. */
+    private fun bkAutoSaveShot() {
+        val f = bkFocusBytes; val g = bkBgBytes
+        if (f == null || g == null) { bkShotFailed(); return }
+        val ori = bkFocusOri
+        endFlash(); restoreZoom()
+        bkWriteProject(f, g, ori, emptyList())
+        bkReset()
+        busy = false
     }
 
     /** Copia pubblica del progetto in Download/MacroCamera: resiste alla disinstallazione, così dopo una nuova installazione si riapre senza rifare la foto. */
@@ -3034,6 +3057,7 @@ class MainActivity : Activity() {
     private fun bkShowOrig(on: Boolean) {
         if (bkStage != 4) return
         bkOrigView = on
+        bkApplyEditUi()
         val shown = bkShown ?: return
         bkCompose(null)
         if (on || bkOpen == 0) bkSetBmp(shown) else bkPrevBmp?.let { bkSetBmp(it) }
