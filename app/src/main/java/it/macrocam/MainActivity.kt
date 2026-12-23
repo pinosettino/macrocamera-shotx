@@ -1106,7 +1106,16 @@ class MainActivity : Activity() {
             setOnTouchListener { _, e ->
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> { gx = e.rawX - bkLevelsBox.translationX; gy = e.rawY - bkLevelsBox.translationY }
-                    MotionEvent.ACTION_MOVE -> { bkLevelsBox.translationX = e.rawX - gx; bkLevelsBox.translationY = e.rawY - gy }
+                    MotionEvent.ACTION_MOVE -> {
+                        val par = bkLevelsBox.parent as? View
+                        val pw = par?.width ?: 0; val ph = par?.height ?: 0
+                        var nx = e.rawX - gx; var ny = e.rawY - gy
+                        if (pw > 0 && ph > 0) {
+                            nx = nx.coerceIn(-bkLevelsBox.left.toFloat(), (pw - bkLevelsBox.width - bkLevelsBox.left).toFloat())
+                            ny = ny.coerceIn(-bkLevelsBox.top.toFloat(), (ph - bkLevelsBox.height - bkLevelsBox.top).toFloat())
+                        }
+                        bkLevelsBox.translationX = nx; bkLevelsBox.translationY = ny
+                    }
                 }
                 true
             }
@@ -1129,7 +1138,6 @@ class MainActivity : Activity() {
         bkLevelsBox.addView(grip, LinearLayout.LayoutParams(MP, dp(26)))
         bkLevelsBox.addView(bkLvTopRows, LinearLayout.LayoutParams(MP, WC))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
-        bkBox.addView(bkLevelsBox, 0, LinearLayout.LayoutParams(MP, WC))
         for (riga in listOf<List<TextView>>(listOf(bkLevelsBtn, bkContourBtn, bkSmartBtn, bkLightBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
@@ -1179,6 +1187,7 @@ class MainActivity : Activity() {
         bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         stage.addView(bkSpin, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
         stage.addView(bkPeekBtn, FrameLayout.LayoutParams(WC, WC, Gravity.TOP or Gravity.END).apply { topMargin = dp(12); rightMargin = dp(12) })
+        stage.addView(bkLevelsBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply { leftMargin = dp(8); rightMargin = dp(8); bottomMargin = dp(14) })
         topArea.addView(bkEdBar, FrameLayout.LayoutParams(MP, MP).apply { leftMargin = dp(4); rightMargin = dp(4) })
 
 
@@ -2492,13 +2501,13 @@ class MainActivity : Activity() {
         val on = bkStage == 4
         bkTopBox.visibility = if (on) View.INVISIBLE else View.VISIBLE
         bkEdBar.visibility = if (on) View.VISIBLE else View.GONE
-        bkBox.visibility = if (on && (bkLevelsOpen || (bkEraserMode == 0 && bkRings))) View.VISIBLE else View.GONE
+        bkBox.visibility = if (on && bkEraserMode == 0 && bkRings) View.VISIBLE else View.GONE
         fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie maschera
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
         look(bkLightBtn, bkLightMode, 0xE62E7D32.toInt())
         if (::bkLevelsBox.isInitialized) {
-            bkLevelsBox.visibility = if (bkLevelsOpen) View.VISIBLE else View.GONE
+            bkLevelsBox.visibility = if (on && bkLevelsOpen) View.VISIBLE else View.GONE
             bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
             look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
             bkLevelsBtn.text = "Levels " + bkLevelNames[bkPair]
@@ -2583,15 +2592,26 @@ class MainActivity : Activity() {
         bkApplyEditUi()
     }
 
-    /** Un tocco fuori dalla finestra Levels la fa sparire. */
+    private var bkSwallow = false                     // il gesto che ha chiuso la finestra Levels non deve fare altro
+
+    private fun bkHit(v: View, x: Int, y: Int): Boolean {
+        if (v.visibility != View.VISIBLE) return false
+        val a = IntArray(2); v.getLocationOnScreen(a)
+        return android.graphics.Rect(a[0], a[1], a[0] + v.width, a[1] + v.height).contains(x, y)
+    }
+
+    /** Un tocco fuori dalla finestra Levels la fa sparire; se cadeva sull'immagine serve solo a questo (niente tratto con la gomma). */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (bkSwallow) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) bkSwallow = false
+            return true
+        }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && bkLevelsOpen && ::bkLevelsBox.isInitialized && bkLevelsBox.visibility == View.VISIBLE) {
-            val a = IntArray(2); bkLevelsBox.getLocationOnScreen(a)
-            val b = IntArray(2); bkLevelsBtn.getLocationOnScreen(b)
             val x = ev.rawX.toInt(); val y = ev.rawY.toInt()
-            val dentro = android.graphics.Rect(a[0], a[1], a[0] + bkLevelsBox.width, a[1] + bkLevelsBox.height).contains(x, y) ||
-                android.graphics.Rect(b[0], b[1], b[0] + bkLevelsBtn.width, b[1] + bkLevelsBtn.height).contains(x, y)
-            if (!dentro) { bkLevelsOpen = false; bkApplyEditUi() }
+            if (!bkHit(bkLevelsBox, x, y) && !bkHit(bkLevelsBtn, x, y)) {
+                bkLevelsOpen = false; bkApplyEditUi()
+                if (::bkView.isInitialized && bkHit(bkView, x, y) && !bkHit(bkPeekBtn, x, y) && !bkHit(bkBox, x, y)) { bkSwallow = true; return true }
+            }
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -3221,6 +3241,7 @@ class MainActivity : Activity() {
                 bkView.setImageDrawable(null)
                 bkView.visibility = View.GONE
                 bkBox.visibility = View.GONE
+                if (::bkLevelsBox.isInitialized) bkLevelsBox.visibility = View.GONE
                 bkEdBar.visibility = View.GONE
                 bkTopBox.visibility = View.VISIBLE
                 bkMsgV.visibility = View.GONE
