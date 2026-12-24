@@ -1106,7 +1106,7 @@ class MainActivity : Activity() {
         })
         bkAimBtn = edBtn("Aim").apply {
             textSize = 12f
-            setOnClickListener { bkAim = !bkAim; bkApplyEditUi(); toast(if (bkAim) "Aim on: touch places the brush, drag to paint" else "Aim off") }
+            setOnClickListener { bkAim = !bkAim; bkAimMode = 0; bkApplyEditUi(); toast(if (bkAim) "Aim on: the thumb moves the brush from a distance; drag the hook to turn the axis" else "Aim off") }
         }
         bkLevelsBtn = edBtn("Levels").apply { textSize = 11f; maxLines = 1; setOnClickListener { bkLevelsToggle() } }
         // finestra Levels (si sposta trascinando la maniglia, sparisce toccando fuori): i livelli, poi i cursori B e M del livello in vista
@@ -2520,7 +2520,7 @@ class MainActivity : Activity() {
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
         look(bkLightBtn, bkLightMode, 0xE62E7D32.toInt())
         look(bkAimBtn, bkAim, 0xE61565C0.toInt())
-        if (!on) bkAimNow()
+        bkAimRefresh()
         if (::bkLevelsBox.isInitialized) {
             bkLevelsBox.visibility = if (on && bkLevelsOpen && !bkOrigView) View.VISIBLE else View.GONE      // con ORIG premuto sparisce, poi riappare
             bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
@@ -2608,38 +2608,134 @@ class MainActivity : Activity() {
     }
 
     private var bkSwallow = false                     // il gesto che ha chiuso la finestra Levels non deve fare altro
-    private var bkAim = false                         // Aim: il tocco posiziona il pennello (disco), si scrive solo trascinando
+    private var bkAim = false                         // Aim: il pollice muove il pennello a distanza; si scrive solo trascinando
     private lateinit var bkAimBtn: TextView
     private lateinit var bkAimView: AimView
-    private val bkAimHideRun = Runnable { if (::bkAimView.isInitialized) { bkAimView.on = false; bkAimView.invalidate() } }
+    private var bkAimBx = Float.NaN                   // posizione del pennello sulla vista
+    private var bkAimBy = Float.NaN
+    private var bkAimTheta = -Math.PI.toFloat() / 2f  // direzione dal pollice al pennello (all'inizio il pennello sta sopra il pollice)
+    private var bkAimMode = 0                         // 0 = nessun dito, 1 = pollice che muove il pennello, 2 = si ruota l'asse trascinando l'aggancio
+    private var bkAimPid = -1
+    private var bkAimOffX = 0f
+    private var bkAimOffY = 0f
+    private var bkAimStartX = 0f
+    private var bkAimStartY = 0f
 
-    /** Il pennello come disco, nel punto toccato: sovrapposto all'immagine, non intercetta i tocchi. */
+    /** Pennello (disco) con l'asse pollice–pennello–aggancio, sovrapposto all'immagine; non intercetta i tocchi. */
     private inner class AimView(ctx: android.content.Context) : View(ctx) {
-        var cx = 0f; var cy = 0f; var r = 0f; var on = false
-        private val pFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x33FFFFFF }
-        private val pWhite = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpf(2.5f); color = Color.WHITE }
-        private val pBlack = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpf(1f); color = Color.BLACK }
-        private val pDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.WHITE }
+        var on = false; var markers = false
+        var bx = 0f; var by = 0f; var r = 0f
+        var tx = 0f; var ty = 0f; var hx = 0f; var hy = 0f
+        var col = Color.WHITE
+        private val pRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val pEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpf(1f); color = Color.BLACK }
+        private val pFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         override fun onDraw(c: Canvas) {
             if (!on) return
-            c.drawCircle(cx, cy, r, pFill)
-            c.drawCircle(cx, cy, r, pWhite)
-            c.drawCircle(cx, cy, Math.max(1f, r - dpf(1.5f)), pBlack)
-            c.drawCircle(cx, cy, dpf(1.5f), pDot)
+            pRing.color = col; pFill.color = (col and 0x00FFFFFF) or 0x33000000
+            if (markers) {
+                pRing.strokeWidth = dpf(1.5f); c.drawLine(tx, ty, hx, hy, pRing)               // l'asse
+                pRing.strokeWidth = dpf(2.5f)
+                c.drawCircle(tx, ty, dpf(22f), pFill); c.drawCircle(tx, ty, dpf(22f), pRing)   // dove posare il pollice
+                c.drawCircle(hx, hy, dpf(14f), pRing); c.drawCircle(hx, hy, dpf(3f), pFill)    // aggancio: trascinato ruota l'asse
+                c.drawCircle(hx, hy, dpf(3f), pRing)
+            }
+            pRing.strokeWidth = dpf(2.5f)
+            c.drawCircle(bx, by, r, pFill); c.drawCircle(bx, by, r, pRing)
+            c.drawCircle(bx, by, Math.max(1f, r - dpf(1.5f)), pEdge)
+            c.drawCircle(bx, by, dpf(1.5f), pRing)
         }
     }
 
     /** Raggio del pennello sullo schermo, in dp (per lo Smart è la sua fascia d'azione). */
     private fun bkBrushRadiusDp(): Float = if (bkSmart && !bkLightMode) bkSmartBandDp() else when (bkBrushSize) { 0 -> 4f; 1 -> 10f; else -> 26f }
 
-    private fun bkAimShow(x: Float, y: Float) {
-        if (!::bkAimView.isInitialized) return
-        ui.removeCallbacks(bkAimHideRun)
-        bkAimView.cx = x; bkAimView.cy = y; bkAimView.r = dpf(bkBrushRadiusDp()); bkAimView.on = true
-        bkAimView.invalidate()
+    private fun bkAimDist(): Float = dpf(63)          // circa 1 cm sullo schermo
+
+    private fun bkAimInit() {
+        val w = bkView.width.toFloat(); val h = bkView.height.toFloat()
+        if (bkAimBx.isNaN() || bkAimBy.isNaN()) { bkAimBx = w / 2f; bkAimBy = h / 2f }
+        bkAimBx = bkAimBx.coerceIn(0f, w); bkAimBy = bkAimBy.coerceIn(0f, h)
     }
-    private fun bkAimLater() { ui.removeCallbacks(bkAimHideRun); ui.postDelayed(bkAimHideRun, if (bkAim) 3000L else 1200L) }    // il disco resta un po' dopo aver alzato il dito
-    private fun bkAimNow() { ui.removeCallbacks(bkAimHideRun); bkAimHideRun.run() }
+
+    /** Aggiorna il disegno del pennello e dell'asse: visibili con Aim acceso e uno strumento di maschera attivo. */
+    private fun bkAimRefresh() {
+        if (!::bkAimView.isInitialized) return
+        val v = bkAimView
+        val act = bkAim && bkStage == 4 && bkEraserMode != 0 && bkOpen == 0 && !bkOrigView && bkView.width > 0
+        if (!act) { if (v.on) { v.on = false; v.invalidate() }; return }
+        bkAimInit()
+        val ux = Math.cos(bkAimTheta.toDouble()).toFloat(); val uy = Math.sin(bkAimTheta.toDouble()).toFloat()
+        val d = bkAimDist()
+        v.on = true; v.markers = bkAimMode != 1                        // con il pollice sul pennello spariscono pollice e aggancio
+        v.bx = bkAimBx; v.by = bkAimBy; v.r = dpf(bkBrushRadiusDp())
+        v.tx = bkAimBx - d * ux; v.ty = bkAimBy - d * uy               // pollice: dalla parte opposta all'aggancio
+        v.hx = bkAimBx + d * ux; v.hy = bkAimBy + d * uy               // aggancio: simmetrico al pollice rispetto al pennello
+        v.col = when (bkTint) { 0 -> Color.rgb(64, 224, 255); 1 -> Color.rgb(255, 64, 255); else -> Color.WHITE }     // opposto alla velatura
+        v.invalidate()
+    }
+
+    /** Tocco con Aim: il pollice appoggia a ~1 cm dal pennello e lo muove; un tocco sull'aggancio ruota l'asse; si scrive solo trascinando. Un secondo dito interrompe il tratto e passa al pinch/pan. */
+    private fun bkAimTouch(e: MotionEvent): Boolean {
+        val ac = e.actionMasked
+        val d = bkAimDist()
+        if (ac == MotionEvent.ACTION_DOWN) {
+            bkAimPid = e.getPointerId(0)
+            bkMulti = false; bkMoved = false
+            bkDownT = android.os.SystemClock.uptimeMillis()
+            bkDownX = e.x; bkDownY = e.y
+            bkAimInit()
+            val ux = Math.cos(bkAimTheta.toDouble()).toFloat(); val uy = Math.sin(bkAimTheta.toDouble()).toFloat()
+            if (Math.hypot((e.x - (bkAimBx + d * ux)).toDouble(), (e.y - (bkAimBy + d * uy)).toDouble()) < dpf(32)) {
+                bkAimMode = 2                                          // si è preso l'aggancio: l'asse ruota intorno al pennello
+            } else {
+                bkAimMode = 1                                          // pollice: il pennello sta a una distanza d, lungo l'asse
+                bkAimOffX = d * ux; bkAimOffY = d * uy
+                bkAimBx = (e.x + bkAimOffX).coerceIn(0f, bkView.width.toFloat()); bkAimBy = (e.y + bkAimOffY).coerceIn(0f, bkView.height.toFloat())
+                bkAimStartX = bkAimBx; bkAimStartY = bkAimBy
+            }
+            bkAimRefresh()
+            return true
+        }
+        val i = e.findPointerIndex(bkAimPid)
+        when (ac) {
+            MotionEvent.ACTION_MOVE -> if (i >= 0) {
+                val x = e.getX(i); val y = e.getY(i)
+                if (bkAimMode == 2) {
+                    if (Math.hypot((x - bkAimBx).toDouble(), (y - bkAimBy).toDouble()) > dpf(8)) bkAimTheta = Math.atan2((y - bkAimBy).toDouble(), (x - bkAimBx).toDouble()).toFloat()
+                } else if (bkAimMode == 1) {
+                    bkAimBx = (x + bkAimOffX).coerceIn(0f, bkView.width.toFloat()); bkAimBy = (y + bkAimOffY).coerceIn(0f, bkView.height.toFloat())
+                    if (!bkMoved && Math.hypot((x - bkDownX).toDouble(), (y - bkDownY).toDouble()) > dpf(8)) {
+                        bkMoved = true; bkStrokeAdd(bkAimStartX, bkAimStartY)      // il tratto parte dal punto in cui era stato posato il pennello
+                    }
+                    if (bkMoved) bkStrokeAdd(bkAimBx, bkAimBy)
+                }
+                bkAimRefresh()
+            }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val mio = ac != MotionEvent.ACTION_POINTER_UP || e.getPointerId(e.actionIndex) == bkAimPid
+                if (mio) {
+                    if (bkAimMode == 1) {
+                        if (bkMoved) bkStrokeEnd()
+                        else if (ac == MotionEvent.ACTION_UP) {                        // un tocco breve: forse la prima metà di un doppio tap (riempimento)
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - bkDownT < 300) {
+                                if (bkLastTapT != 0L && bkDownT - bkLastTapT < 450 && Math.hypot((bkDownX - bkLastTapX).toDouble(), (bkDownY - bkLastTapY).toDouble()) < dpf(40)) {
+                                    bkLastTapT = 0L
+                                    bkDoubleTap(bkAimStartX, bkAimStartY)
+                                } else { bkLastTapT = bkDownT; bkLastTapX = bkDownX; bkLastTapY = bkDownY }
+                            } else bkLastTapT = 0L
+                        }
+                        bkTapStroke = false
+                    }
+                    bkAimMode = 0; bkAimPid = -1
+                    bkAimRefresh()
+                }
+            }
+            else -> {}                                                 // POINTER_DOWN e simili: ignorati
+        }
+        return true
+    }
 
     private fun bkHit(v: View, x: Int, y: Int): Boolean {
         if (v.visibility != View.VISIBLE) return false
@@ -2674,6 +2770,7 @@ class MainActivity : Activity() {
     private fun bkSizeLook() = bkSym(bkSizeBtn, "SML".substring(bkBrushSize, bkBrushSize + 1), "Brush")
 
     private fun bkPeekLook() {
+        bkAimRefresh()
         bkModeBtns.forEachIndexed { i, b ->
             (b.background as GradientDrawable).setColor(if (bkOpen == i + 1) 0xE6EF6C00.toInt() else 0xCC2C2C2E.toInt())
         }
@@ -3128,17 +3225,18 @@ class MainActivity : Activity() {
      */
     private fun bkTouch(e: MotionEvent): Boolean {
         if (bkStage != 4) return false
-        bkScaleDet.onTouchEvent(e)
+        val aimAttivo = bkAim && bkEraserMode != 0 && bkOpen == 0
+        bkScaleDet.onTouchEvent(e)                                                    // il pinch funziona sempre, anche con Aim
+        if (aimAttivo && e.actionMasked != MotionEvent.ACTION_POINTER_DOWN && (e.actionMasked == MotionEvent.ACTION_DOWN || !bkMulti)) return bkAimTouch(e)    // Aim: il pollice muove il pennello a distanza
+        if (aimAttivo && e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) { bkAimMode = 0; bkAimPid = -1; bkAimRefresh() }       // un secondo dito: da qui in poi pinch e pan
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 bkMulti = false; bkMoved = false
                 bkDownT = android.os.SystemClock.uptimeMillis()
                 bkDownX = e.x; bkDownY = e.y; bkLastX = e.x; bkLastY = e.y
-                if (bkEraserMode != 0 && bkOpen == 0) bkAimShow(e.x, e.y) else bkAimNow()
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 bkMulti = true
-                bkAimNow()
                 bkStrokeEnd()                                        // se c'era un tratto in corso, lo chiude
                 val c = bkFocus(e); bkLastX = c[0]; bkLastY = c[1]
             }
@@ -3148,9 +3246,8 @@ class MainActivity : Activity() {
                 } else if (bkMulti) {                                // dopo un pizzico, il dito rimasto sposta l'immagine
                     bkPanBy(e.x - bkLastX, e.y - bkLastY); bkLastX = e.x; bkLastY = e.y
                 } else if (bkEraserMode != 0 && bkOpen == 0) {
-                    bkAimShow(e.x, e.y)                                   // il disco segue il dito (o il pennino)
-                    if (!bkMoved && Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(if (bkAim) 8 else 3)) {
-                        bkMoved = true; bkStrokeAdd(bkDownX, bkDownY)      // il tratto parte dal punto in cui era stato posato
+                    if (!bkMoved && Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(3)) {
+                        bkMoved = true; bkStrokeAdd(bkDownX, bkDownY)
                     }
                     if (bkMoved) bkStrokeAdd(e.x, e.y)
                 } else if (bkZoom > 1.01f) {
@@ -3167,7 +3264,6 @@ class MainActivity : Activity() {
                     // l'intervallo si misura tra i due appoggi (non tra le due levate): il doppio tap non deve essere velocissimo
                     if (bkLastTapT != 0L && bkDownT - bkLastTapT < 450 && Math.hypot((bkDownX - bkLastTapX).toDouble(), (bkDownY - bkLastTapY).toDouble()) < dpf(40)) {
                         bkLastTapT = 0L
-                        bkAimNow()
                         bkDoubleTap(bkDownX, bkDownY)
                         return true
                     }
@@ -3175,13 +3271,12 @@ class MainActivity : Activity() {
                 } else bkLastTapT = 0L
                 if (!bkMulti && bkEraserMode != 0 && bkOpen == 0) {
                     val prima = bkStrokes.size
-                    if (!bkMoved && !bkAim) bkStrokeAdd(bkDownX, bkDownY)      // tocco senza trascinare: un colpetto (con Aim il tocco posiziona soltanto)
+                    if (!bkMoved) bkStrokeAdd(bkDownX, bkDownY)      // tocco senza trascinare: un colpetto
                     bkStrokeEnd()
                     bkTapStroke = !bkMoved && bkStrokes.size > prima
                 } else bkTapStroke = false
-                if (bkEraserMode != 0 && bkOpen == 0 && !bkMulti) bkAimLater()
             }
-            MotionEvent.ACTION_CANCEL -> { bkAimNow(); bkStrokeEnd() }
+            MotionEvent.ACTION_CANCEL -> bkStrokeEnd()
         }
         return true
     }
