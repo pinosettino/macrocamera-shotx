@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 65 · filtro bokeh: SMART in diretta, progetti"
+private const val BUILD_TAG = "build 66 · due livelli, profondità dipinta"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -658,17 +658,16 @@ class MainActivity : Activity() {
     // parametri per livello, indice 0..6 = livello −2…4
     private val bkLvB = doubleArrayOf(0.58, 0.44, 0.0, 0.44, 0.58, 0.70, 0.81)   // B: quanto è sfocato il livello (0..1); il livello 0 è sempre 0
     private val bkLvM = DoubleArray(7)                                         // M: morbidezza del bordo del livello verso quello dietro (0..1)
-    private val bkLevelNames = arrayOf("−2", "−1", "0", "1", "2", "3", "4")
-    private val bkLevelBtns = ArrayList<TextView>()
+    private var bkTarget = 0                          // 0 = mask (livello 1), 1 = inv (livello 2), 2 = nul (libero)
+    private val bkTargetNames = arrayOf("mask", "inv", "nul")
+    private var bkGreyF = 0.5f; private var bkPSizeF = 0.3f; private var bkSoftF = 0.5f      // pennello grigio (0..1)
+    private fun bkPaintDp() = 3f + 60f * bkPSizeF
+    private lateinit var bkPaintBtn: TextView
     private lateinit var bkLevelsBtn: TextView
     private lateinit var bkLevelsBox: LinearLayout
-    private lateinit var bkLvTopRows: LinearLayout
-    private lateinit var bkLvTitle: TextView
     private lateinit var bkSliderLB: BokehSlider
     private lateinit var bkSliderLM: BokehSlider
-    private var bkLvShown = -1                        // livello i cui cursori sono mostrati ora nella finestra
-    private var bkLvToastT = 0L
-    private var bkLevelsOpen = false                  // finestra Levels aperta
+    private var bkLevelsOpen = false                  // finestra Paint aperta
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge maschera), 3 = livello di sfocatura
     private var bkBrushSize = 1                       // 0 = S, 1 = M, 2 = L
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
@@ -687,7 +686,6 @@ class MainActivity : Activity() {
     private var bkMoved = false                       // il dito si è mosso abbastanza da disegnare
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
-    private var bkPair = 2                            // livello in vista (indice 0..6 = livello −2…4); il 6 è lo sfondo: nessuna maschera
     private var bkTint = 0                           // colore della velatura delle maschere: 0 = rosso, 1 = verde, 2 = nessuna
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
@@ -1100,19 +1098,18 @@ class MainActivity : Activity() {
         val redoBtn = edBtn("→").apply { textSize = 20f; setOnClickListener { bkStep(bkRedo, bkStrokes) } }
         // due righe: in alto Levels e gli strumenti di selezione, sotto le gomme
         bkEdBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        bkLevelBtns.clear()
-        for (i in 0..6) bkLevelBtns.add(edBtn(bkLevelNames[i]).apply {
-            textSize = 15f; setOnClickListener { bkSetLevel(i) }
-        })
         bkAimBtn = edBtn("Aim").apply {
             textSize = 12f
             setOnClickListener { bkAim = !bkAim; bkAimMode = 0; bkApplyEditUi(); toast(if (bkAim) "Aim on: the thumb moves the brush from a distance; drag the hook to turn the axis" else "Aim off") }
         }
-        bkLevelsBtn = edBtn("Levels").apply { textSize = 11f; maxLines = 1; setOnClickListener { bkLevelsToggle() } }
-        // finestra Levels (si sposta trascinando la maniglia, sparisce toccando fuori): i livelli, poi i cursori B e M del livello in vista
-        bkSliderLB = BokehSlider(this, "B").apply { f = 0f; onChange = { v -> bkSetLevelB(bkPair, v.toDouble()) } }
-        bkSliderLM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkLvM[bkPair] = v.toDouble(); bkRefreshSoon() } }
-        bkLvTitle = TextView(this).apply { setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER }
+        bkLevelsBtn = edBtn("mask").apply {
+            textSize = 13f
+            setOnClickListener { bkTarget = (bkTarget + 1) % 3; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
+        }
+        bkPaintBtn = edBtn("Paint").apply { setOnClickListener { bkPaintToggle() } }
+        // finestra Paint: tono (nero..bianco), dimensione, morbidezza; B = sfocatura del nero, M = bordo tra i due livelli
+        bkSliderLB = BokehSlider(this, "B").apply { f = 0.81f; onChange = { v -> bkLvB[6] = v.toDouble(); bkRefreshSoon() } }
+        bkSliderLM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkLvM[2] = v.toDouble(); bkRefreshSoon() } }
         val grip = TextView(this).apply {
             text = "::   drag to move   ::"; setTextColor(0xFFAAAAAA.toInt()); textSize = 11f; gravity = Gravity.CENTER
             var gx = 0f; var gy = 0f
@@ -1133,25 +1130,21 @@ class MainActivity : Activity() {
                 true
             }
         }
-        bkLvTopRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val lvRow = LinearLayout(this)
-        bkLevelBtns.forEach { b ->
-            b.setPadding(dp(1), dp(1), dp(1), dp(1))
-            lvRow.addView(b, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(2); marginEnd = dp(2); topMargin = dp(2) })
-        }
-        bkLvTopRows.addView(lvRow, LinearLayout.LayoutParams(MP, WC))
-        val slRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        slRow.addView(bkLvTitle, LinearLayout.LayoutParams(dp(40), dp(52)))
-        slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(52), 1f))
-        slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(52), 1f))
         bkLevelsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(4), dp(2), dp(4), dp(4))
             background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xCC1C1C1E.toInt()) }
         }
         bkLevelsBox.addView(grip, LinearLayout.LayoutParams(MP, dp(26)))
-        bkLevelsBox.addView(bkLvTopRows, LinearLayout.LayoutParams(MP, WC))
+        for ((lettera, v0, imposta) in listOf(
+                Triple("G", bkGreyF, { v: Float -> bkGreyF = v }),
+                Triple("S", bkPSizeF, { v: Float -> bkPSizeF = v; bkAimRefresh() }),
+                Triple("F", bkSoftF, { v: Float -> bkSoftF = v })))
+            bkLevelsBox.addView(BokehSlider(this, lettera).apply { f = v0; onChange = { v -> imposta(v) } }, LinearLayout.LayoutParams(MP, dp(48)))
+        val slRow = LinearLayout(this)
+        slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(48), 1f))
+        slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(48), 1f))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
-        for (riga in listOf<List<TextView>>(listOf(bkLevelsBtn, bkContourBtn, bkSmartBtn, bkLightBtn, bkAimBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(listOf(bkLevelsBtn, bkPaintBtn, bkContourBtn, bkSmartBtn, bkLightBtn, bkAimBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2453,7 +2446,7 @@ class MainActivity : Activity() {
     }
 
     // ---- ritocco a mano della maschera: gomma meno (cancella) e gomma più (aggiunge), con zoom a pizzico ----
-    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkPair = 2; bkOpen = 0; bkMode = 0; bkLevelsOpen = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
+    private fun bkClearEdits() { bkStrokes.clear(); bkRedo.clear(); bkTarget = 0; bkOpen = 0; bkMode = 0; bkLevelsOpen = false; bkLive = null; bkShown = null; bkLast = null; bkCur = null; bkEraserMode = 0; bkZoom = 1f; bkTx = 0f; bkTy = 0f }
 
     private fun bkStrokesSnapshot(): List<FloatArray> {
         val l = ArrayList<FloatArray>(bkStrokes)          // i tratti conclusi non vengono più modificati
@@ -2523,16 +2516,15 @@ class MainActivity : Activity() {
         bkAimRefresh()
         if (::bkLevelsBox.isInitialized) {
             bkLevelsBox.visibility = if (on && bkLevelsOpen && !bkOrigView) View.VISIBLE else View.GONE      // con ORIG premuto sparisce, poi riappare
-            bkLevelBtns.forEachIndexed { i, b -> look(b, i == bkPair && !bkLightMode, 0xE61565C0.toInt()) }
-            look(bkLevelsBtn, bkLevelsOpen, 0xE61565C0.toInt())
-            bkLevelsBtn.text = "Levels " + bkLevelNames[bkPair]
-            if (bkLevelsOpen && bkLvShown != bkPair) bkLevelUi()
+            look(bkLevelsBtn, bkTarget != 2, if (bkTarget == 0) 0xE61565C0.toInt() else 0xE66A1B9A.toInt())
+            bkLevelsBtn.text = bkTargetNames[bkTarget]
+            look(bkPaintBtn, bkEraserMode == 3, 0xE6EF6C00.toInt())
         }
         look(bkTintBtn, bkTint != 2, if (bkTint == 1) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
-        bkSmartBox.visibility = if (bkSmart && bkEraserMode != 0 && !bkLightMode) View.VISIBLE else View.GONE
+        bkSmartBox.visibility = if (bkSmart && bkEraserMode in 1..2 && !bkLightMode) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings && bkEraserMode == 0) View.VISIBLE else View.GONE
         bkPeekLook()
         bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
@@ -2567,44 +2559,19 @@ class MainActivity : Activity() {
         if (::bkSliderLB.isInitialized) bkLevelUi()
     }
 
-    /** B minimo di un livello: il valore del livello più vicino al fuoco (per −1 e 1 è 0, cioè B del livello 0). */
-    private fun bkLvLo(i: Int): Double = when (i) { 0 -> bkLvB[1]; 1, 2, 3 -> 0.0; else -> bkLvB[i - 1] }
-
-    /** B di un livello: il cursore (0..1) percorre l'intervallo dal valore del livello più vicino fino al massimo.
-     *  Alzando un livello, il minimo di quelli più lontani sale e li trascina; abbassandolo non si trascina mai nessuno. */
-    private fun bkSetLevelB(i: Int, f: Double) {
-        if (i == 2) return
-        val lo = bkLvLo(i)
-        bkLvB[i] = lo + f.coerceIn(0.0, 1.0) * (1.0 - lo)
-        if (i == 1) { if (bkLvB[0] < bkLvB[1]) bkLvB[0] = bkLvB[1] }
-        else if (i >= 3) for (j in i + 1..6) if (bkLvB[j] < bkLvB[i]) bkLvB[j] = bkLvB[i]
-        bkRefreshSoon()
-    }
-
-    /** Mostra nella finestra Levels i due cursori del livello in vista (il livello 0 non ha B, il 4 non ha M). */
+    /** Allinea i cursori B e M della finestra Paint. */
     private fun bkLevelUi() {
-        val i = bkPair
-        bkLvShown = i
-        bkLvTitle.text = bkLevelNames[i]
-        bkSliderLB.visibility = if (i == 2) View.INVISIBLE else View.VISIBLE
-        bkSliderLM.visibility = if (i == 6) View.INVISIBLE else View.VISIBLE
-        val lo = bkLvLo(i)
-        bkSliderLB.f = (if (i == 2 || lo >= 0.999) 0.0 else (bkLvB[i] - lo) / (1.0 - lo)).toFloat(); bkSliderLB.invalidate()
-        bkSliderLM.f = bkLvM[i].toFloat(); bkSliderLM.invalidate()
+        bkSliderLB.f = bkLvB[6].toFloat(); bkSliderLB.invalidate()
+        bkSliderLM.f = bkLvM[2].toFloat(); bkSliderLM.invalidate()
     }
 
-    /** Sceglie il livello in vista: ne mostra la maschera (parte da quella già costruita) e i suoi cursori. */
-    private fun bkSetLevel(i: Int) {
+    /** Primo tocco: pennello grigio e sua finestra. Con la finestra aperta: spegne il pennello. */
+    private fun bkPaintToggle() {
         if (bkStage != 4) return
-        bkPair = i; bkLightMode = false
-        bkClosePreview(); bkApplyEditUi(); bkRequestPreview()
-    }
-
-    private fun bkLevelsToggle() {
-        if (bkStage != 4) return
-        bkLevelsOpen = !bkLevelsOpen
-        if (bkLevelsOpen) { bkLvShown = -1; bkLevelUi() }
-        bkApplyEditUi()
+        bkClosePreview()
+        if (bkEraserMode == 3 && bkLevelsOpen) { bkEraserMode = 0; bkLevelsOpen = false }
+        else { bkEraserMode = 3; bkLevelsOpen = true; bkLightMode = false; bkLevelUi() }
+        bkApplyEditUi(); bkRequestPreview()
     }
 
     private var bkSwallow = false                     // il gesto che ha chiuso la finestra Levels non deve fare altro
@@ -2648,7 +2615,7 @@ class MainActivity : Activity() {
     }
 
     /** Raggio del pennello sullo schermo, in dp (per lo Smart è la sua fascia d'azione). */
-    private fun bkBrushRadiusDp(): Float = if (bkSmart && !bkLightMode) bkSmartBandDp() else when (bkBrushSize) { 0 -> 4f; 1 -> 10f; else -> 26f }
+    private fun bkBrushRadiusDp(): Float = if (bkEraserMode == 3) bkPaintDp() else if (bkSmart && !bkLightMode) bkSmartBandDp() else when (bkBrushSize) { 0 -> 4f; 1 -> 10f; else -> 26f }
 
     private fun bkAimDist(): Float = dpf(63)          // circa 1 cm sullo schermo
 
@@ -2743,7 +2710,7 @@ class MainActivity : Activity() {
         return android.graphics.Rect(a[0], a[1], a[0] + v.width, a[1] + v.height).contains(x, y)
     }
 
-    /** Un tocco fuori dalla finestra Levels la fa sparire; se cadeva sull'immagine serve solo a questo (niente tratto con la gomma). */
+    /** Un tocco fuori dalla finestra Paint la fa sparire; se cadeva sull'immagine serve solo a questo (niente tratto con la gomma). */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (bkSwallow) {
             if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) bkSwallow = false
@@ -2751,7 +2718,7 @@ class MainActivity : Activity() {
         }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && bkLevelsOpen && ::bkLevelsBox.isInitialized && bkLevelsBox.visibility == View.VISIBLE) {
             val x = ev.rawX.toInt(); val y = ev.rawY.toInt()
-            if (!bkHit(bkLevelsBox, x, y) && !bkHit(bkLevelsBtn, x, y) && !bkHit(bkPeekBtn, x, y)) {     // Preview e ORIG non la chiudono
+            if (!bkHit(bkLevelsBox, x, y) && !bkHit(bkLevelsBtn, x, y) && !bkHit(bkPaintBtn, x, y) && !bkHit(bkPeekBtn, x, y)) {     // Preview e ORIG non la chiudono
                 bkLevelsOpen = false; bkApplyEditUi()
                 if (::bkView.isInitialized && bkHit(bkView, x, y) && !bkHit(bkPeekBtn, x, y) && !bkHit(bkBox, x, y)) { bkSwallow = true; return true }
             }
@@ -2800,6 +2767,8 @@ class MainActivity : Activity() {
         if (bkStage != 4) return
         bkClosePreview()
         bkEraserMode = if (bkEraserMode == mode) 0 else mode
+        bkLevelsOpen = false
+        bkRequestPreview()
                 bkApplyEditUi()
     }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushSize = (bkBrushSize + 1) % 3; bkApplyEditUi() }
@@ -2810,10 +2779,7 @@ class MainActivity : Activity() {
         val st = from.removeAt(from.size - 1); to.add(st)
         val code = st[0].toInt()
         if (code in 410..411) bkLightMode = true
-        else {
-            bkLightMode = false
-            bkPair = if (code == 200) 2 else if (code in 300..305) code - 300 else if (code > 100) code - 101 else Math.abs(code) % 20 - 1
-        }
+        else bkLightMode = false
         bkApplyEditUi()
         bkRequestPreview()
     }
@@ -2832,7 +2798,7 @@ class MainActivity : Activity() {
     /** Scrive il progetto (le due foto, le impostazioni e i ritocchi) nell'app e, se possibile, anche in Download/MacroCamera. */
     private fun bkWriteProject(f: ByteArray, g: ByteArray, ori: Int, strokes: List<FloatArray>) {
         val meta = org.json.JSONObject().apply {
-            put("v", 5); put("ori", ori); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
+            put("v", 6); put("ori", ori); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
             put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
             put("smartTol", bkSmartTolF.toDouble()); put("smartBand", bkSmartBandF.toDouble())
             put("strokes", org.json.JSONArray().apply { strokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
@@ -2997,7 +2963,7 @@ class MainActivity : Activity() {
             bkRingTol = p.optDouble("ringTol", 0.3).toFloat(); bkSliderR.f = bkRingTol
             bkSmartTolF = p.optDouble("smartTol", 0.38).toFloat(); bkSmartBandF = p.optDouble("smartBand", 0.2).toFloat()
             val arr = p.optJSONArray("strokes")
-            val vecchio = p.optInt("v", 1) < 5                  // dalla versione 5 ogni livello ha la propria maschera: i vecchi ritocchi non sono compatibili
+            val vecchio = p.optInt("v", 1) < 6                  // dalla versione 6 ci sono due livelli e la profondità dipinta: i vecchi ritocchi non sono compatibili
             var scartati = 0
             for (i in 0 until (arr?.length() ?: 0)) {
                 val a = arr!!.getJSONArray(i)
@@ -3019,9 +2985,8 @@ class MainActivity : Activity() {
 
     private fun bkFillAt(x: Float, y: Float) {
         if (bkStage != 4 || bkOpen != 0 || bkLightMode) return
-        if (bkPair > 5) { toast("Level 4 is the background: it has no mask"); return }
         val p = bkViewToMask(x, y) ?: run { toast("Tocco fuori dall'immagine"); return }
-        bkStrokes.add(floatArrayOf(300f + bkPair, p[0], p[1])); bkRedo.clear()
+        bkStrokes.add(floatArrayOf(600f, p[0], p[1])); bkRedo.clear()
         bkPeekLook()
         bkRequestPreview()
     }
@@ -3048,16 +3013,14 @@ class MainActivity : Activity() {
         val p = bkViewToMask(x, y) ?: return
         var cur = bkCur
         if (cur == null) {
-            if (!bkLightMode && bkPair > 5) {
-                val t = System.currentTimeMillis()
-                if (t - bkLvToastT > 1500) { bkLvToastT = t; toast("Level 4 is the background: it has no mask") }
-                return
-            }
             cur = ArrayList()
             if (bkLightMode) cur.add(if (bkEraserMode == 2) 411f else 410f)      // luci: + ne aggiunge una, − toglie quelle sotto il pennello
-            else cur.add(((if (bkEraserMode == 2) 1 else -1) * (bkPair + 1 + (if (bkSmart) 20 else 0))).toFloat())
-            if (bkSmart && !bkLightMode) { cur.add(bkFracFromDp(bkSmartBandDp())); cur.add(bkSmartTol()) }   // fascia e tolleranza di questo tratto
-            else cur.add(bkBrushFrac())
+            else if (bkEraserMode == 3) { cur.add(500f + bkTarget); cur.add(bkFracFromDp(bkPaintDp())); cur.add(bkGreyF); cur.add(bkSoftF) }
+            else {
+                cur.add((if (bkEraserMode == 2) 1f else -1f) * (if (bkSmart) 21 else 1))
+                if (bkSmart) { cur.add(bkFracFromDp(bkSmartBandDp())); cur.add(bkSmartTol()) }   // fascia e tolleranza di questo tratto
+                else cur.add(bkBrushFrac())
+            }
             bkCur = cur
         }
         val n = cur.size
@@ -3068,19 +3031,42 @@ class MainActivity : Activity() {
 
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
-        val smart = Math.abs(c[0]) > 20f
-        val hdr = if (Math.abs(c[0]) in 21f..26f) 3 else 2
+        val smart = Math.abs(c[0]) == 21f
+        val paint = c[0] >= 500f
+        val hdr = if (paint) 4 else if (smart) 3 else 2
         bkSmartBase = null
         if (c.size >= hdr + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
         bkLast = null
         bkPeekLook()
-        if (bkStale || smart || bkLightMode) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
+        if (bkStale || smart || paint || bkLightMode) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
     }
 
     /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
     private fun bkLiveDraw(p: FloatArray) {
         if (bkLightMode) return                       // sulle luci si vede il risultato a dito alzato
+        if (bkEraserMode == 3) {                      // pennello grigio: si disegna sulla mappa di profondità
+            val l = bkLive ?: return
+            val g = l[3] ?: return
+            val c = bkCur ?: return
+            val x = p[0] * g.width; val y = p[1] * g.height
+            val r = Math.max(1f, c[1] * Math.max(g.width, g.height))
+            val a = bkLast ?: floatArrayOf(x, y)
+            val tono = (c[2] * 255).toInt()
+            val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(tono, tono, tono); strokeWidth = 2 * r; strokeCap = Paint.Cap.ROUND
+                if (c[3] > 0.02f) maskFilter = android.graphics.BlurMaskFilter(r * c[3] * 0.6f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            }
+            val box = RectF(Math.min(a[0], x), Math.min(a[1], y), Math.max(a[0], x), Math.max(a[1], y)).apply { inset(-2 * r - 5, -2 * r - 5) }
+            val cv = Canvas(g)
+            cv.saveLayer(box, null)
+            cv.drawLine(a[0], a[1], x, y, pen)
+            l[1]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }) }   // mai nell'altro livello
+            cv.restore()
+            bkLast = floatArrayOf(x, y)
+            bkCompose(box); bkView.invalidate()
+            return
+        }
         if (bkSmart) {                                // SMART: si vede subito il tratto agganciato ai contorni
             if (bkSmartBase == null) bkSmartBase = bkLive?.get(2)?.copy(Bitmap.Config.ARGB_8888, true)
             bkSmartLive(); return
@@ -3159,6 +3145,18 @@ class MainActivity : Activity() {
         }
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
         if (bkOrigView) return
+        if (bkEraserMode == 3 && !bkLightMode) l[3]?.let { g ->        // vista in bianco e nero, con il confine dei due livelli
+            cv.drawBitmap(g, 0f, 0f, Paint().apply { alpha = 225 })
+            if (bkTint != 2) l[1]?.let { cv.drawBitmap(it, 0f, 0f, velo((tono(70, false)))) }
+            l[2]?.let { m ->
+                cv.saveLayer(dirty, null)
+                val pv = velo(Color.YELLOW)
+                cv.drawBitmap(m, -2f, 0f, pv); cv.drawBitmap(m, 2f, 0f, pv); cv.drawBitmap(m, 0f, -2f, pv); cv.drawBitmap(m, 0f, 2f, pv)
+                cv.drawBitmap(m, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) })
+                cv.restore()
+            }
+            return
+        }
         val lo = l[1]
         lo?.let { cv.drawBitmap(it, 0f, 0f, velo(Color.argb(150, 105, 105, 105))) }          // area dei livelli precedenti: ingrigita
         if (bkTint != 2) {                                       // il resto (lo sfondo dell'ultimo livello) velato di rosso o verde; con "nessuna" niente
@@ -3297,7 +3295,7 @@ class MainActivity : Activity() {
         val rings = bkRings
         val ringSens = 32.0 - 24.0 * bkRingTol
         val lightsMode = bkLightMode
-        val pair = bkPair
+        val pair = if (bkEraserMode == 3) bkTarget else 2
         val ori = bkFocusOri
         bkExec.execute {
             var bmp: Bitmap? = null

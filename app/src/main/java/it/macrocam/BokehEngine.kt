@@ -638,11 +638,13 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 
     private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double, r: Double): Double = fr.sig[livelloAt(m, cx, cy, r)]
 
-    /** Calcola il sigma di ogni cerchio con maschere a bordo fisso, così muovere M non cambia quali luci hanno l'anello. */
+    /** Sigma di ogni cerchio dalla profondità dipinta (mp = [maschera, profondità]), divisa in 4 gradini. */
     fun preparaAnelli(fr: Frame, mp: List<Mat>) {
-        fr.ringSig = DoubleArray(circles.size) { sigmaAt(fr, mp, circles[it][0], circles[it][1], circles[it][2]) }
+        val lv = Mat(); mp[1].convertTo(lv, CvType.CV_32F, -4.0, 4.0)
+        val gradini = List(6) { k -> Mat().also { if (k >= 2) Imgproc.threshold(lv, it, k - 1.5, 1.0, Imgproc.THRESH_BINARY) } }
+        fr.ringSig = DoubleArray(circles.size) { sigmaAt(fr, gradini, circles[it][0], circles[it][1], circles[it][2]) }
+        gradini.forEach { it.release() }; lv.release()
     }
-
 
     /** Somma in luce lineare i dischi della seconda foto, alla dimensione data dal livello, sulle sole bande che li toccano. */
     private fun aggiungiAnelli(accs: List<Mat>, fr: Frame, occl: Mat, x0: Int, y0: Int, bw: Int, bh: Int) {
@@ -947,10 +949,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private val lvView = LvCache()                    // maschere per livello a bordo quasi netto: la sfumatura M si aggiunge dopo (ammorbidisci)
 
     /**
-     * Le 6 maschere dei livelli -2, -1, 0, 1, 2, 3 (indici 0..5), a bordo quasi netto e DISGIUNTE: ogni pixel appartiene a un solo livello.
-     * Ciò che non è in nessuna maschera è il livello 4 (sfondo). Il livello 0 parte con il soggetto stimato (T); le altre partono vuote.
-     * Ogni ritocco è ereditato dai livelli con numero più alto: ciò che si aggiunge a un livello esce dai successivi; ciò che si toglie torna allo sfondo.
-     * Copie: chi le riceve le rilascia.
+     * Due mappe: [0] maschera 0/1 (1 = livello 1, 0 = livello 2, l'inverso), [1] profondità dipinta (bianco 1 = nitido,
+     * nero 0 = massima sfocatura). Partenza: soggetto stimato (T) bianco, resto nero. Copie: chi le riceve le rilascia.
      */
     private fun makeAssign(s: Mat, tau: Double, strokes: List<FloatArray>?): List<Mat> {
         val cache = lvView
@@ -962,14 +962,14 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         if (!valida) {
             cur?.forEach { it.release() }
             val aw = alphaGrab(s, tau, 1.0)
-            val a2 = Mat(); aw.convertTo(a2, CvType.CV_32F); aw.release(); clip(a2, 0.0, 1.0)      // soggetto = livello 0
-            cur = List(6) { if (it == 2) a2 else Mat.zeros(a2.rows(), a2.cols(), CvType.CV_32F) }
+            val mask = Mat(); Imgproc.threshold(aw, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
+            val depth = Mat(); aw.convertTo(depth, CvType.CV_32F); aw.release(); clip(depth, 0.0, 1.0)
+            cur = listOf(mask, depth)
             cache.masks = cur; cache.tau = tq; cache.applied.clear()
         }
         val m = cur!!
         try {
             for (i in cache.applied.size until st.size) { applicaTratto(m, st[i], STROKE_SOFT); cache.applied.add(st[i]) }
-            if (st.isEmpty() || st[st.size - 1][0].toInt() !in 300..305) fillNote = ""      // il messaggio vale solo per un secchiello appena dato
         } catch (t: Throwable) {
             m.forEach { it.release() }; cache.masks = null; cache.applied.clear()      // cache incoerente: si rifà da capo
             throw t
@@ -977,128 +977,63 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return m.map { it.clone() }
     }
 
-    /**
-     * Le 6 maschere annidate che usa il rendering (copie): la maschera k vale "tutto dal livello k-1 in poi"
-     * (0 = da -1, 1 = da 0, 2 = da 1, 3 = da 2, 4 = da 3, 5 = da 4), cioè uno meno la somma dei livelli fino al k.
-     */
-    private fun makeLevels(s: Mat, tau: Double, strokes: List<FloatArray>?): List<Mat> {
-        val a = makeAssign(s, tau, strokes)
-        val r = ArrayList<Mat>()
-        val cum = Mat.zeros(a[0].rows(), a[0].cols(), CvType.CV_32F)
-        for (k in 0..5) {
-            Core.add(cum, a[k], cum)
-            val x = Mat(); cum.convertTo(x, CvType.CV_32F, -1.0, 1.0); clip(x, 0.0, 1.0); r.add(x)
-        }
-        cum.release(); a.forEach { it.release() }
-        return r
+    /** Profondità -> scena continua 0 (nitido) .. 4 (massima sfocatura), con il bordo ammorbidito da M. */
+    private fun ammorbidisci(raw: List<Mat>, lm: DoubleArray): Lv {
+        val lev = Mat(); raw[1].convertTo(lev, CvType.CV_32F, -4.0, 4.0)
+        val tot = edge0Sigma(lm[2].coerceIn(0.0, 1.0))
+        val scene = Mat(); blurWide(lev, scene, Math.sqrt(max(0.0, tot * tot - 1.0))); clip(scene, 0.0, 4.0)
+        lev.release()
+        val bg1 = Mat(); scene.copyTo(bg1); clip(bg1, 0.0, 1.0)
+        return Lv(bg1, scene, null, null, null, null, null)
     }
 
-    /**
-     * Costruisce i livelli pronti per il rendering. Le 6 maschere grezze sono la catena annidata (0 = da -1 in poi, 1 = da 0, 2 = da 1,
-     * 3 = da 2, 4 = da 3, 5 = da 4). Ciò che è scontornato dalla maschera 0 è il livello -2; ciò che è scontornato dalla 1 (e non dalla 0) è il -1.
-     * lm = morbidezza M di ogni livello (-2..4, indice 0..6): M del livello n è la morbidezza del suo bordo verso il livello dietro.
-     * sl = sigma di sfocatura (px LOW) di ogni livello.
-     * Livello 0 (contorno del soggetto): sigma assoluta. Livelli 1..3 (confini 1/2, 2/3, 3/4): sigma = M per la differenza di sfocatura dei due livelli.
-     * Davanti (-2, -1): la sagoma si sfuma col RAGGIO del livello, più la morbidezza M: un livello davanti sfoca ciò che sta dietro.
-     * Ritorna mappe nuove; 'raw' resta di chi chiama.
-     */
-    private fun ammorbidisci(raw: List<Mat>, lm: DoubleArray, sl: DoubleArray): Lv {
-        val kL = LAVORO / LOW
-        val sb = DoubleArray(NB + 1)                                      // sigma dei livelli 1..4 in px di lavoro (stessa regola di build())
-        for (n in 1..NB) sb[n] = max(1.8, sl[n + 2]) * kL
-        val soft = ArrayList<Mat>()
-        for (j in 0 until NB) {                                           // maschere 2..5 = confini 0/1, 1/2, 2/3, 3/4
-            val d = Mat()
-            val v = lm[2 + j].coerceIn(0.0, 1.0)                          // M del livello j
-            if (j == 0) {
-                val tot = edge0Sigma(v)
-                blurWide(raw[2], d, Math.sqrt(max(0.0, tot * tot - 1.0)))   // alphaGrab ha già sfumato di 1 px
-            } else {
-                val tot = max(1.0, EDGE_N_K * v * v * (sb[j + 1] - sb[j]))
-                blurWide(raw[2 + j], d, tot)
-            }
-            clip(d, 0.0, 1.0)
-            if (j > 0) Core.min(d, soft[j - 1], d)
-            soft.add(d)
-        }
-        val scene = Mat(); soft[0].copyTo(scene)
-        for (j in 1 until NB) Core.add(scene, soft[j], scene)
-        val bg1 = soft[0]
-        for (j in 1 until NB) soft[j].release()
-        val haDavanti = Core.minMaxLoc(raw[0]).minVal < 0.5 || Core.minMaxLoc(raw[1]).minVal < 0.5
-        if (!haDavanti) return Lv(bg1, scene, null, null, null, null, null)
-        val s1 = max(1.0, Math.hypot(sl[1] * kL, EDGE0_MAX * lm[1].coerceIn(0.0, 1.0).let { it * it }))
-        val s2 = max(1.0, Math.hypot(sl[0] * kL, EDGE0_MAX * lm[0].coerceIn(0.0, 1.0).let { it * it }))
-        val w2 = Mat(); raw[0].convertTo(w2, CvType.CV_32F, -1.0, 1.0)     // livello -2: ciò che è scontornato dalla maschera 0
-        val f1u = Mat(); raw[1].convertTo(f1u, CvType.CV_32F, -1.0, 1.0)   // tutto ciò che sta davanti al livello 0 (-1 e -2)
-        val w1 = Mat(); Core.subtract(f1u, w2, w1); clip(w1, 0.0, 1.0)     // solo il livello -1 (senza gli oggetti del -2)
-        val a1 = Mat(); blurWide(w1, a1, s1); clip(a1, 0.0, 1.0)           // il livello -1 non ridisegna gli oggetti del -2: sotto il loro bordo c'è la scena
-        val a2 = Mat(); blurWide(w2, a2, s2); clip(a2, 0.0, 1.0)
-        val dil = Mat(); Imgproc.dilate(f1u, dil, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0)))
-        val fd = Mat(); blurWide(dil, fd, 2.5); clip(fd, 0.0, 1.0)
-        dil.release(); f1u.release()
-        // dietro gli oggetti davanti il livello della scena non ha salti sul loro contorno: si estende dall'esterno, così il bordo sfocato si fonde con ogni livello
-        val known = Mat(); fd.convertTo(known, CvType.CV_32F, -1.0, 1.0)
-        val sceneExt = fillMulti(scene, known, doubleArrayOf(240.0, 100.0, 40.0, 16.0, 6.0))
-        known.release(); scene.release()
-        return Lv(bg1, sceneExt, a1, a2, w1, w2, fd)
-    }
-
-    /**
-     * Dopo una modifica al livello k: il livello k resta fuori dall'area dei livelli precedenti (non si dipinge sul grigio) e ciò che
-     * ha di nuovo esce dai livelli successivi, che ereditano la variazione. Ogni pixel resta in un solo livello.
-     */
-    private fun riordina(a: List<Mat>, k: Int) {
+    /** v = a*tone + (1-a)*v */
+    private fun mescola(v: Mat, a: Mat, tone: Double) {
         scoped {
-            val cum = track(Mat.zeros(a[0].rows(), a[0].cols(), CvType.CV_32F))
-            for (j in 0 until k) Core.add(cum, a[j], cum)
-            for (j in k..5) {
-                val av = mat(); cum.convertTo(av, CvType.CV_32F, -1.0, 1.0); clip(av, 0.0, 1.0)
-                Core.min(a[j], av, a[j])
-                Core.add(cum, a[j], cum)
-            }
+            val d = mat(); v.convertTo(d, CvType.CV_32F, -1.0, tone)
+            Core.multiply(d, a, d); Core.add(v, d, v)
         }
     }
 
+    /**
+     * Codici: ±1 (±21 smart) maschera; 500/501/502 pennello grigio limitato a maschera / inversa / libero
+     * [codice, raggio, tono, morbidezza, punti...]; 600 doppio tap [600, u, v]; 410/411 luci.
+     */
     private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
         val code = st[0].toInt()
-        if (code == 200) {                                  // INVERTI: scambia dentro e fuori nella maschera del livello 0 (il soggetto)
-            m[2].convertTo(m[2], CvType.CV_32F, -1.0, 1.0)
-            riordina(m, 2)
+        val mask = m[0]; val depth = m[1]
+        if (code == 600) {                                  // doppio tap: livello 1 tutto bianco, livello 2 tutto nero
+            val x = (st[1] * mask.cols()).toInt().coerceIn(0, mask.cols() - 1)
+            val y = (st[2] * mask.rows()).toInt().coerceIn(0, mask.rows() - 1)
+            val uno = mask.get(y, x)[0] > 0.5
+            scoped {
+                val sel = mat(); Core.compare(mask, Scalar(0.5), sel, if (uno) Core.CMP_GT else Core.CMP_LE)
+                depth.setTo(Scalar(if (uno) 1.0 else 0.0), sel)
+            }
             return
         }
-        if (code in 300..305) { riempiZona(m, code - 300, st[1], st[2]); return }   // doppio tap: secchiello
-        if (code in 410..411) return                        // maschera delle luci: non tocca i livelli
-        if (code > 100) return                              // vecchio RIEMPI globale: non più usato
-        val ac = abs(code); val smart = ac in 21..26            // 21..26 = pennello intelligente
-        val k = (if (smart) ac - 20 else ac) - 1
-        if (k !in 0..5 || st.size < (if (smart) 5 else 4)) return
-        val im = imgWork
-        fun pennello(d: Mat, v: Double) { if (smart && im != null) stampSmart(d, im, st, 3, st[1], sg, v, st[2].toDouble()) else stamp(d, st, 2, st[1], sg, v) }     // SMART: [codice, fascia, tolleranza, punti...]
-        pennello(m[k], if (code > 0) 1.0 else 0.0)
-        if (code > 0) riordina(m, k)
-    }
-
-    /** Secchiello: la zona collegata, ancora libera (non occupata dai livelli precedenti), sotto il punto (u, v) passa al livello k. */
-    private fun riempiZona(m: List<Mat>, k: Int, u: Float, v: Float) {
-        if (k !in 0..5) return
-        scoped {
-            val zone = track(Mat.zeros(m[0].rows(), m[0].cols(), CvType.CV_32F))
-            for (j in 0 until k) Core.add(zone, m[j], zone)
-            zone.convertTo(zone, CvType.CV_32F, -1.0, 1.0); clip(zone, 0.0, 1.0)         // area libera per il livello k
-            val bin = mat(); Imgproc.threshold(zone, bin, 0.5, 255.0, Imgproc.THRESH_BINARY)
-            val b8 = mat(); bin.convertTo(b8, CvType.CV_8U)
-            val lbl = mat(); Imgproc.connectedComponents(b8, lbl, 4, CvType.CV_32S)
-            val x = (u * lbl.cols()).toInt().coerceIn(0, lbl.cols() - 1)
-            val y = (v * lbl.rows()).toInt().coerceIn(0, lbl.rows() - 1)
-            val l0 = lbl.get(y, x)[0]
-            fillNote = if (l0 > 0) "" else "Niente da riempire: il punto toccato è nell'area dei livelli precedenti"
-            if (l0 > 0) {
-                val comp = mat(); Core.compare(lbl, Scalar(l0), comp, Core.CMP_EQ)
-                val cf = mat(); comp.convertTo(cf, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                Core.max(m[k], cf, m[k])
-                riordina(m, k)
+        if (code in 500..502) {
+            if (st.size < 6) return
+            scoped {
+                val a = track(Mat.zeros(mask.rows(), mask.cols(), CvType.CV_32F))
+                val rad = st[1] * max(mask.cols(), mask.rows()).toDouble()
+                stamp(a, st, 4, st[1], sg + st[3] * 0.6 * rad, 1.0)
+                if (code == 500) Core.multiply(a, mask, a)
+                if (code == 501) { val inv = mat(); mask.convertTo(inv, CvType.CV_32F, -1.0, 1.0); Core.multiply(a, inv, a) }
+                mescola(depth, a, st[2].toDouble())
             }
+            return
+        }
+        val ac = abs(code); val smart = ac == 21
+        if ((ac != 1 && ac != 21) || st.size < (if (smart) 5 else 4)) return
+        val v = if (code > 0) 1.0 else 0.0
+        scoped {
+            val prima = mat(); mask.copyTo(prima)
+            val im = imgWork
+            if (smart && im != null) stampSmart(mask, im, st, 3, st[1], sg, v, st[2].toDouble()) else stamp(mask, st, 2, st[1], sg, v)
+            // ciò che entra nel livello 1 diventa bianco, ciò che ne esce diventa nero
+            val diff = mat(); Core.absdiff(mask, prima, diff)
+            mescola(depth, diff, v)
         }
     }
 
@@ -1239,12 +1174,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
-    /** Sigma di sfocatura (px LOW) dei 7 livelli (-2..4) dai loro cursori B. Il livello 0 è sempre nitido; per lato B non cala allontanandosi dal fuoco. */
+    /** Il cursore B (lvB[6]) dà la sfocatura del nero; i 4 gradini intermedi crescono con (n/4)^1.5. */
     private fun sigmasLow(lvB: DoubleArray): DoubleArray {
-        val s = DoubleArray(7) { if (it == 2) 0.0 else extraFrac(lvB[it]) * LOW }
-        s[0] = max(s[0], s[1])
-        for (i in 4..6) s[i] = max(s[i], s[i - 1])
-        return s
+        val top = extraFrac(lvB[6]) * LOW
+        return DoubleArray(7) { if (it <= 2) 0.0 else top * Math.pow((it - 2) / 4.0, 1.5) }
     }
 
     private fun extraFrac(b: Double): Double {
@@ -1319,7 +1252,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val c = comp ?: return null
         val s = sMap ?: return null
         val m = makeAssign(s, tau, strokes)
-        val res = arrayOfNulls<Bitmap>(3)
+        val res = arrayOfNulls<Bitmap>(4)
         try {
             scoped {
                 fun bmp(x: Mat): Bitmap {
@@ -1334,14 +1267,14 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 val f = mat(); c.warpFocus(f)
                 val rgba = mat(); Imgproc.cvtColor(f, rgba, Imgproc.COLOR_BGR2RGBA)
                 res[0] = bmp(rgba)
-                val fino = if (pair >= 6) 6 else pair                  // livello 4 = solo sfondo: tutti gli altri sono "precedenti"
-                if (fino > 0) {
-                    val u = track(Mat.zeros(m[0].rows(), m[0].cols(), CvType.CV_32F))
-                    for (j in 0 until fino) Core.add(u, m[j], u)
-                    clip(u, 0.0, 1.0)
-                    res[1] = maschera(u)                               // area occupata dai livelli precedenti (ingrigita)
-                }
-                if (pair <= 5) res[2] = maschera(m[pair])              // maschera del livello in vista (parte vuota)
+                // pair = bersaglio del pennello grigio: 0 maschera, 1 inversa, 2 libero
+                if (pair == 0) { val inv = mat(); m[0].convertTo(inv, CvType.CV_32F, -1.0, 1.0); res[1] = maschera(inv) }
+                if (pair == 1) res[1] = maschera(m[0])
+                res[2] = maschera(m[0])
+                val g8 = mat(); m[1].convertTo(g8, CvType.CV_8U, 255.0, 0.0)
+                val pieno = track(Mat(g8.rows(), g8.cols(), CvType.CV_8U, Scalar(255.0)))
+                val q = mat(); Core.merge(listOf(g8, g8, g8, pieno), q)
+                res[3] = bmp(q)
             }
         } finally { m.forEach { it.release() } }
         if (lights) {
@@ -1358,14 +1291,14 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val s = sMap ?: return null
         c.ringSens = ringSens
         if (rings) { c.active = c.lightList(strokes); ringCount = c.numCircles() }
-        val raw = makeLevels(s, tau, strokes)
+        val raw = makeAssign(s, tau, strokes)
         var lvs: Lv? = null
         var fr: Frame? = null
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
         val rgba = Mat()
         try {
             val sl = sigmasLow(lvB)
-            val lv = ammorbidisci(raw, lvM, sl); lvs = lv
+            val lv = ammorbidisci(raw, lvM); lvs = lv
             fr = c.build(lv, sl, rings)
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
@@ -1393,9 +1326,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             c = Composer(f, g, wF, sbFrac)
             c.ringSens = ringSens
             if (rings) c.active = c.lightList(strokes)
-            val rw = makeLevels(s, tau, strokes); raw = rw
+            val rw = makeAssign(s, tau, strokes); raw = rw
             val sl = sigmasLow(lvB)
-            val lv = ammorbidisci(rw, lvM, sl); lvs = lv
+            val lv = ammorbidisci(rw, lvM); lvs = lv
             fr = c.build(lv, sl, rings)
             if (rings) c.preparaAnelli(fr, rw)
             out = Mat(c.H, c.W, CvType.CV_8UC3)
