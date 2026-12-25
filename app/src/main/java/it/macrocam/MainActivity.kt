@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 70 · soggetto dal confronto delle due foto"
+private const val BUILD_TAG = "build 72 · Lazo"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -663,6 +663,7 @@ class MainActivity : Activity() {
     private var bkGreyF = 0.5f; private var bkPSizeF = 0.3f; private var bkSoftF = 0.5f      // pennello grigio (0..1)
     private fun bkPaintDp() = 3f + 60f * bkPSizeF
     private lateinit var bkPaintBtn: TextView
+    private lateinit var bkLassoBtn: TextView                 // Lazo = strumento 4
     private lateinit var bkLevelsBtn: TextView
     private lateinit var bkLevelsBox: LinearLayout
     private lateinit var bkSliderLB: BokehSlider
@@ -1106,6 +1107,7 @@ class MainActivity : Activity() {
             textSize = 13f
             setOnClickListener { bkTarget = (bkTarget + 1) % 3; bkLightMode = false; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() }
         }
+        bkLassoBtn = edBtn("Lazo").apply { setOnClickListener { bkLightMode = false; bkSetEraser(4) } }
         bkPaintBtn = edBtn("Paint").apply { setOnClickListener { bkPaintToggle() } }
         // finestra Paint: tono (nero..bianco), dimensione, morbidezza; B = sfocatura del nero, M = bordo tra i due livelli
         bkSliderLB = BokehSlider(this, "B").apply { f = 0.81f; onChange = { v -> bkLvB[6] = v.toDouble(); bkRefreshSoon() } }
@@ -1144,7 +1146,7 @@ class MainActivity : Activity() {
         slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(48), 1f))
         slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(48), 1f))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
-        for (riga in listOf<List<TextView>>(listOf(bkLevelsBtn, bkPaintBtn, bkContourBtn, bkSmartBtn, bkLightBtn, bkAimBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(listOf(bkLevelsBtn, bkPaintBtn, bkContourBtn, bkSmartBtn, bkLightBtn, bkAimBtn), listOf(bkLassoBtn, bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2520,6 +2522,7 @@ class MainActivity : Activity() {
             bkLevelsBtn.text = bkTargetNames[bkTarget]
             look(bkPaintBtn, bkEraserMode == 3, 0xE6EF6C00.toInt())
         }
+        look(bkLassoBtn, bkEraserMode == 4, 0xE6EF6C00.toInt())
         look(bkTintBtn, bkTint != 2, if (bkTint == 1) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
@@ -3015,6 +3018,7 @@ class MainActivity : Activity() {
         if (cur == null) {
             cur = ArrayList()
             if (bkLightMode) cur.add(if (bkEraserMode == 2) 411f else 410f)      // luci: + ne aggiunge una, − toglie quelle sotto il pennello
+            else if (bkEraserMode == 4) { cur.add(700f); cur.add(0f) }
             else if (bkEraserMode == 3) { cur.add(500f + bkTarget); cur.add(bkFracFromDp(bkPaintDp())); cur.add(bkGreyF); cur.add(bkSoftF) }
             else {
                 cur.add((if (bkEraserMode == 2) 1f else -1f) * (if (bkSmart) 21 else 1))
@@ -3032,19 +3036,34 @@ class MainActivity : Activity() {
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         val smart = Math.abs(c[0]) == 21f
-        val paint = c[0] >= 500f
+        val lasso = c[0] == 700f
+        val paint = c[0] >= 500f && !lasso
         val hdr = if (paint) 4 else if (smart) 3 else 2
         bkSmartBase = null
-        if (c.size >= hdr + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
+        if (c.size >= hdr + (if (lasso) 6 else 2)) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
         bkLast = null
         bkPeekLook()
-        if (bkStale || smart || paint || bkLightMode) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
+        if (lasso) { bkEraserMode = 0; bkApplyEditUi() }              // un giro solo: poi si ritocca con mask+ / mask−
+        if (bkStale || smart || paint || lasso || bkLightMode) { bkStale = false; bkRequestPreview() }     // il tratto intelligente si aggancia ai contorni a dito alzato
     }
 
     /** Disegna il segmento direttamente sulla maschera a video: nessun calcolo del motore. */
     private fun bkLiveDraw(p: FloatArray) {
         if (bkLightMode) return                       // sulle luci si vede il risultato a dito alzato
+        if (bkEraserMode == 4) {                      // Lazo: si vede solo la linea
+            val foto = bkLive?.get(0) ?: return
+            val out = bkShown ?: return
+            val x = p[0] * foto.width; val y = p[1] * foto.height
+            val a = bkLast ?: floatArrayOf(x, y)
+            val cv = Canvas(out); cv.setMatrix(bkRot)
+            cv.drawLine(a[0], a[1], x, y, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.YELLOW; strokeWidth = Math.max(2f, foto.width / 300f); strokeCap = Paint.Cap.ROUND
+            })
+            bkLast = floatArrayOf(x, y)
+            bkView.invalidate()
+            return
+        }
         if (bkEraserMode == 3) {                      // pennello grigio: si disegna sulla mappa di profondità
             val l = bkLive ?: return
             val g = l[3] ?: return
@@ -3235,6 +3254,7 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 bkMulti = true
+                if (bkEraserMode == 4 && bkCur != null) { bkCur = null; bkLast = null; bkRequestPreview() }     // due dita: il giro si annulla
                 bkStrokeEnd()                                        // se c'era un tratto in corso, lo chiude
                 val c = bkFocus(e); bkLastX = c[0]; bkLastY = c[1]
             }

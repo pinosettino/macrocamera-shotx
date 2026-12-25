@@ -10,6 +10,7 @@ import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
+import org.opencv.core.MatOfPoint
 import org.opencv.core.Rect
 import org.opencv.core.Point
 import org.opencv.core.Scalar
@@ -873,119 +874,6 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 // ---------------------------------------------------------------------------------------------
 private fun ell(n: Int): Mat = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(n.toDouble(), n.toDouble()))
 
-/** Tiene le zone collegate con area almeno pari a 'quota' della più grande (maschere 0/255). */
-private fun tieniGrandi(m: Mat, quota: Double) {
-    scoped {
-        val lbl = mat(); val stats = mat(); val cent = mat()
-        val n = Imgproc.connectedComponentsWithStats(m, lbl, stats, cent, 8, CvType.CV_32S)
-        if (n > 1) {
-            val st = IntArray(n * 5); stats.get(0, 0, st)
-            var big = 0
-            for (i in 1 until n) big = max(big, st[i * 5 + Imgproc.CC_STAT_AREA])
-            val lab = IntArray(m.rows() * m.cols()); lbl.get(0, 0, lab)
-            m.put(0, 0, ByteArray(lab.size) { if (lab[it] != 0 && st[lab[it] * 5 + Imgproc.CC_STAT_AREA] >= quota * big) -1 else 0 })
-        }
-    }
-}
-
-/** Chiude la sagoma lungo i margini della foto (la mano esce dall'inquadratura) e ne riempie l'interno. */
-private fun riempiSagoma(core: Mat) {
-    scoped {
-        val w = core.cols(); val h = core.rows(); val fascia = 15
-        val px = ByteArray(w * h); core.get(0, 0, px)
-        fun chiudi(n: Int, pos: (Int, Int) -> Int) {
-            var primo = -1; var ultimo = -1
-            for (i in 0 until n) if ((0 until fascia).any { px[pos(i, it)].toInt() != 0 }) { if (primo < 0) primo = i; ultimo = i }
-            if (ultimo > primo) for (i in primo..ultimo) px[pos(i, 0)] = -1
-        }
-        chiudi(w) { x, d -> (h - 1 - d) * w + x }          // margine basso
-        chiudi(h) { y, d -> y * w + w - 1 - d }            // destro
-        chiudi(h) { y, d -> y * w + d }                    // sinistro
-        chiudi(w) { x, d -> d * w + x }                    // alto
-        core.put(0, 0, px)
-        val pad = mat(); Core.copyMakeBorder(core, pad, 1, 1, 1, 1, Core.BORDER_CONSTANT, Scalar(0.0))
-        Imgproc.floodFill(pad, track(Mat.zeros(h + 4, w + 4, CvType.CV_8U)), Point(0.0, 0.0), Scalar(255.0))
-        val buchi = mat(); Core.bitwise_not(track(pad.submat(1, h + 1, 1, w + 1)), buchi)
-        Core.bitwise_or(core, buchi, core)
-    }
-}
-
-/**
- * Maschera dal confronto delle due foto. La seconda è a fuoco alla distanza minima: il soggetto, da nitido a sfocato,
- * perde molto più dettaglio dello sfondo, che era già sfocato. Le zone con forte perdita fanno da seme a GrabCut.
- * img = foto a fuoco allineata (alla risoluzione di lavoro), bg = seconda foto. Ritorna alpha 0..1 o null.
- */
-private fun mascheraDueFoto(img: Mat, bg: Mat): Mat? {
-    val out = Mat()
-    var ok = false
-    scoped {
-        val rows = img.rows(); val cols = img.cols()
-        fun grigio(m: Mat): Mat {
-            val gr = mat(); Imgproc.cvtColor(m, gr, Imgproc.COLOR_BGR2GRAY)
-            val rs = mat(); Imgproc.resize(gr, rs, img.size(), 0.0, 0.0, Imgproc.INTER_AREA)
-            val f = mat(); rs.convertTo(f, CvType.CV_32F)
-            return f
-        }
-        fun dettaglio(f: Mat): Mat {
-            val q = mat(); blur(f, q, 0.8)
-            val l = mat(); Imgproc.Laplacian(q, l, CvType.CV_32F, 3)
-            Core.absdiff(l, Scalar(0.0), l)
-            val e = mat(); blur(l, e, 4.0)
-            return e
-        }
-        val f1 = grigio(img); val f2 = grigio(bg)
-        f2.convertTo(f2, CvType.CV_32F, Core.mean(f1).`val`[0] / max(1.0, Core.mean(f2).`val`[0]), 0.0)
-        val a = dettaglio(f1); val c = dettaglio(f2)
-        val num = mat(); Core.add(a, Scalar(1.5), num)
-        val den = mat(); Core.add(c, Scalar(1.5), den)
-        val r = mat(); Core.divide(num, den, r)
-        val lg = mat(); Core.log(r, lg)
-        val q = mat(); blur(lg, q, 3.0)                                   // q = quanto dettaglio si perde
-        fun sopra(m: Mat, v: Double): Mat { val x = mat(); Core.compare(m, Scalar(v), x, Core.CMP_GT); return x }
-
-        val core = mat(); Core.bitwise_and(sopra(q, 0.35), sopra(a, 2.5), core)
-        Imgproc.morphologyEx(core, core, Imgproc.MORPH_CLOSE, track(ell(25)))
-        Imgproc.morphologyEx(core, core, Imgproc.MORPH_OPEN, track(ell(9)))
-        tieniGrandi(core, 0.25)
-        riempiSagoma(core)
-        Imgproc.morphologyEx(core, core, Imgproc.MORPH_OPEN, track(ell(21)))     // via le strisce sottili (sedie, tavoli)
-        val quota = Core.countNonZero(core).toDouble() / (rows * cols)
-        val dentro = mat(); Imgproc.erode(core, dentro, track(ell(11)))
-        val sicuro = mat(); Core.bitwise_and(dentro, sopra(q, 0.6), sicuro)
-        if (quota in 0.01..0.9 && Core.countNonZero(sicuro) >= 200) {
-            val m0 = track(Mat(rows, cols, CvType.CV_8U, Scalar(2.0)))            // 2 = probabile sfondo
-            val largo = mat(); Imgproc.dilate(core, largo, track(ell(61)))
-            val lontano = mat(); Core.compare(largo, Scalar(0.0), lontano, Core.CMP_EQ)
-            m0.setTo(Scalar(0.0), lontano)
-            m0.setTo(Scalar(3.0), core)
-            m0.setTo(Scalar(1.0), sicuro)
-            val nitido = sopra(a, 3.0)                                            // con dettaglio ma senza perdita: sfondo
-            val piatto = mat(); Core.compare(q, Scalar(0.15), piatto, Core.CMP_LT)
-            val interno = mat(); Imgproc.erode(core, interno, track(ell(21)))
-            val fuoriInterno = mat(); Core.bitwise_not(interno, fuoriInterno)
-            val veto = mat(); Core.bitwise_and(nitido, piatto, veto); Core.bitwise_and(veto, fuoriInterno, veto)
-            m0.setTo(Scalar(0.0), veto)
-            val ds = minOf(1.0, 400.0 / max(rows, cols))
-            val imgS = mat(); Imgproc.resize(img, imgS, Size(0.0, 0.0), ds, ds, Imgproc.INTER_AREA)
-            val mS = mat(); Imgproc.resize(m0, mS, imgS.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
-            Imgproc.grabCut(imgS, mS, Rect(), track(Mat()), track(Mat()), 4, Imgproc.GC_INIT_WITH_MASK)
-            val s1 = mat(); Core.compare(mS, Scalar(1.0), s1, Core.CMP_EQ)
-            val s3 = mat(); Core.compare(mS, Scalar(3.0), s3, Core.CMP_EQ)
-            val fg = mat(); Core.bitwise_or(s1, s3, fg)
-            val up = mat(); Imgproc.resize(fg, up, img.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            val bin = mat(); Imgproc.threshold(up, bin, 127.0, 255.0, Imgproc.THRESH_BINARY)
-            tieniGrandi(bin, 0.1)
-            val p = mat(); bin.convertTo(p, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val g01 = mat(); f1.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            guided(g01, p, 4, 1e-3, out)                                          // bordo sul contorno vero
-            clip(out, 0.0, 1.0)
-            ok = true
-        }
-    }
-    if (!ok) { out.release(); return null }
-    return out
-}
-
 /**
  * Maschera di partenza con GrabCut: la nitidezza misurata (T) dà i semi, i colori e i contorni decidono il resto,
  * comprese le zone lisce senza texture (unghia, pelle, muri). Ritorna alpha 0..1 (1 = soggetto a fuoco) o null.
@@ -1035,7 +923,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var pb: Mat? = null
     private var wPrev = DoubleArray(6)
     private var sMap: Mat? = null
-    private var dueFoto: Mat? = null                      // maschera dal confronto delle due foto (null: si usa la sola nitidezza)
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
     private var gcAlpha: Mat? = null                      // ultima maschera GrabCut
     private var gcTau = Double.NaN                        // T (quantizzato) a cui si riferisce
@@ -1049,7 +936,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Maschera di partenza: GrabCut (calcolato solo quando T cambia, poi in cache); se non riesce, la sola nitidezza. */
     private fun alphaGrab(s: Mat, tau: Double, edge: Double): Mat {
-        dueFoto?.let { val o = Mat(); blur(it, o, edge); clip(o, 0.0, 1.0); return o }
         val tq = Math.round(tau * 20.0) / 20.0
         val img = imgWork
         if (img != null && gcTau != tq) {
@@ -1104,6 +990,43 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return Lv(bg1, scene, null, null, null, null, null)
     }
 
+    /**
+     * Lazo [700, 0, u, v, ...]: il contorno grossolano tracciato col dito (GrabCut: fuori = sfondo, il centro = soggetto,
+     * la fascia lungo il bordo la decidono colori e contorni). Sostituisce la maschera: dentro bianco, fuori nero.
+     */
+    private fun lazo(mask: Mat, depth: Mat, st: FloatArray) {
+        val img = imgWork ?: return
+        if (st.size < 8) return
+        scoped {
+            val ds = minOf(1.0, 500.0 / max(img.rows(), img.cols()))
+            val imgS = mat(); Imgproc.resize(img, imgS, Size(0.0, 0.0), ds, ds, Imgproc.INTER_AREA)
+            val punti = Array((st.size - 2) / 2) { Point(st[2 + 2 * it].toDouble() * imgS.cols(), st[3 + 2 * it].toDouble() * imgS.rows()) }
+            val poli = track(MatOfPoint(*punti))
+            val dentro = track(Mat.zeros(imgS.rows(), imgS.cols(), CvType.CV_8U))
+            Imgproc.fillPoly(dentro, listOf(poli), Scalar(255.0))
+            val largo = mat(); Imgproc.dilate(dentro, largo, track(ell(11)))
+            val centro = mat(); Imgproc.erode(dentro, centro, track(ell(61)))
+            val g = track(Mat.zeros(imgS.rows(), imgS.cols(), CvType.CV_8U))       // 0 = sfondo sicuro
+            g.setTo(Scalar(2.0), largo); g.setTo(Scalar(3.0), dentro); g.setTo(Scalar(1.0), centro)
+            val n = Core.countNonZero(dentro)
+            if (n < 100 || Core.countNonZero(largo) > g.total() - 100) {
+                fillNote = "Lazo: contorno troppo piccolo o troppo grande"
+                return@scoped
+            }
+            Imgproc.grabCut(imgS, g, Rect(), track(Mat()), track(Mat()), 6, Imgproc.GC_INIT_WITH_MASK)
+            val s1 = mat(); Core.compare(g, Scalar(1.0), s1, Core.CMP_EQ)
+            val s3 = mat(); Core.compare(g, Scalar(3.0), s3, Core.CMP_EQ)
+            val fg = mat(); Core.bitwise_or(s1, s3, fg)
+            val p = mat(); fg.convertTo(p, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val up = mat(); Imgproc.resize(p, up, mask.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
+            val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val fine = mat(); guided(g01, up, 4, 1e-3, fine)
+            Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
+            mask.copyTo(depth)
+        }
+    }
+
     /** v = a*tone + (1-a)*v */
     private fun mescola(v: Mat, a: Mat, tone: Double) {
         scoped {
@@ -1119,6 +1042,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
         val code = st[0].toInt()
         val mask = m[0]; val depth = m[1]
+        if (code == 700) { lazo(mask, depth, st); return }
         if (code == 600) {                                  // doppio tap: livello 1 tutto bianco, livello 2 tutto nero
             val x = (st[1] * mask.cols()).toInt().coerceIn(0, mask.cols() - 1)
             val y = (st[2] * mask.rows()).toInt().coerceIn(0, mask.rows() - 1)
@@ -1347,7 +1271,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val s = computeSMap(fw)
             sMap = s
             imgWork = Mat().also { Imgproc.resize(fw, it, Size(s.cols().toDouble(), s.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA) }
-            dueFoto = try { mascheraDueFoto(imgWork!!, b) } catch (t: Throwable) { android.util.Log.e("Bokeh", "due foto", t); null }
             val aw1 = alphaWork(s, 1.0)                         // stima dello sfondo con T=1.0 come nel codice originale
             sbFrac = estimateSb(fw, b, aw1)
             aw1.release(); fw.release()
@@ -1474,7 +1397,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         pf?.release(); pf = null
         pb?.release(); pb = null
         sMap?.release(); sMap = null
-        dueFoto?.release(); dueFoto = null
         imgWork?.release(); imgWork = null
         gcAlpha?.release(); gcAlpha = null
         for (cch in listOf(lvView)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.applied.clear() }
