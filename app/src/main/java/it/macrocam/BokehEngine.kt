@@ -992,10 +992,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /**
      * Lazo [700, 0, u, v, ...]: il contorno grossolano tracciato col dito (GrabCut: fuori = sfondo, il centro = soggetto,
-     * la fascia lungo il bordo la decidono colori e contorni). 700 sostituisce la maschera: dentro bianco, fuori nero.
-     * 701 (Lazo+) la estende solo dentro il nuovo giro: ciò che entra diventa bianco, il resto non cambia.
+     * la fascia lungo il bordo la decidono colori e contorni). Sostituisce la maschera: dentro bianco, fuori nero.
      */
-    private fun lazo(mask: Mat, depth: Mat, st: FloatArray, aggiungi: Boolean) {
+    private fun lazo(mask: Mat, depth: Mat, st: FloatArray) {
         val img = imgWork ?: return
         if (st.size < 8) return
         scoped {
@@ -1009,11 +1008,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val centro = mat(); Imgproc.erode(dentro, centro, track(ell(61)))
             val g = track(Mat.zeros(imgS.rows(), imgS.cols(), CvType.CV_8U))       // 0 = sfondo sicuro
             g.setTo(Scalar(2.0), largo); g.setTo(Scalar(3.0), dentro); g.setTo(Scalar(1.0), centro)
-            if (aggiungi) {                                                       // ciò che è già scelto insegna i colori del soggetto
-                val gia = mat(); Imgproc.resize(mask, gia, imgS.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
-                val gia8 = mat(); Core.compare(gia, Scalar(0.5), gia8, Core.CMP_GT)
-                g.setTo(Scalar(1.0), gia8)
-            }
             val sfondo = mat(); Core.compare(g, Scalar(0.0), sfondo, Core.CMP_EQ)
             if (Core.countNonZero(dentro) < 100 || Core.countNonZero(sfondo) < 100) {
                 fillNote = "Lazo: contorno troppo piccolo o troppo grande"
@@ -1028,19 +1022,54 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
             val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val fine = mat(); guided(g01, up, 4, 1e-3, fine)
-            if (!aggiungi) {
-                Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
-                mask.copyTo(depth)
+            Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
+            mask.copyTo(depth)
+        }
+    }
+
+    /**
+     * Ritocco locale [701 o 702, 0, u, v, ...]: ricalcola il bordo solo dentro il giro, alla risoluzione di lavoro,
+     * imparando i colori da ciò che sta attorno. 701 (Lazo+) può solo aggiungere, 702 (Lazo−) può solo togliere.
+     */
+    private fun ritocco(mask: Mat, depth: Mat, st: FloatArray, aggiungi: Boolean) {
+        val img = imgWork ?: return
+        if (st.size < 8) return
+        scoped {
+            val punti = Array((st.size - 2) / 2) { Point(st[2 + 2 * it].toDouble() * mask.cols(), st[3 + 2 * it].toDouble() * mask.rows()) }
+            val poli = track(MatOfPoint(*punti))
+            val box = Imgproc.boundingRect(poli)
+            val margine = max(24, (0.35 * max(box.width, box.height)).toInt())
+            val x0 = max(0, box.x - margine); val y0 = max(0, box.y - margine)
+            val x1 = minOf(mask.cols(), box.x + box.width + margine); val y1 = minOf(mask.rows(), box.y + box.height + margine)
+            if (x1 - x0 < 8 || y1 - y0 < 8) return@scoped
+            val zona = Rect(x0, y0, x1 - x0, y1 - y0)
+            val intero = track(Mat.zeros(mask.rows(), mask.cols(), CvType.CV_8U))
+            Imgproc.fillPoly(intero, listOf(poli), Scalar(255.0))
+            val dentro = track(intero.submat(zona))
+            val cur = track(mask.submat(zona))
+            val scelto = mat(); Core.compare(cur, Scalar(0.5), scelto, Core.CMP_GT)
+            val g = track(Mat.zeros(zona.height, zona.width, CvType.CV_8U))       // fuori dal giro: certo (0 o 1)
+            g.setTo(Scalar(1.0), scelto)
+            g.setTo(Scalar(if (aggiungi) 3.0 else 2.0), dentro)                   // dentro: probabile
+            val certo = mat(); Core.compare(g, Scalar(if (aggiungi) 0.0 else 1.0), certo, Core.CMP_EQ)
+            val ris = mat()
+            if (Core.countNonZero(certo) < 50) {
+                // niente attorno da cui imparare: si riempie (o si svuota) esattamente il giro
+                dentro.copyTo(ris)
+                if (!aggiungi) Core.bitwise_not(ris, ris)
             } else {
-                val nuovo = mat(); Imgproc.threshold(fine, nuovo, 0.5, 1.0, Imgproc.THRESH_BINARY)
-                val zona = mat(); Imgproc.resize(largo, zona, mask.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
-                val zf = mat(); zona.convertTo(zf, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                Core.multiply(nuovo, zf, nuovo)                                   // fuori dal giro non si tocca nulla
-                val prima = mat(); mask.copyTo(prima)
-                Core.max(mask, nuovo, mask)
-                val entrato = mat(); Core.subtract(mask, prima, entrato)
-                mescola(depth, entrato, 1.0)
+                Imgproc.grabCut(track(img.submat(zona)), g, Rect(), track(Mat()), track(Mat()), 5, Imgproc.GC_INIT_WITH_MASK)
+                val s1 = mat(); Core.compare(g, Scalar(1.0), s1, Core.CMP_EQ)
+                val s3 = mat(); Core.compare(g, Scalar(3.0), s3, Core.CMP_EQ)
+                Core.bitwise_or(s1, s3, ris)
             }
+            val nuovo = mat(); ris.convertTo(nuovo, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val prima = mat(); cur.copyTo(prima)
+            val unito = mat()
+            if (aggiungi) Core.max(cur, nuovo, unito) else Core.min(cur, nuovo, unito)
+            unito.copyTo(cur, dentro)                                             // fuori dal giro non si tocca nulla
+            val cambiato = mat(); Core.absdiff(cur, prima, cambiato)
+            mescola(track(depth.submat(zona)), cambiato, if (aggiungi) 1.0 else 0.0)
         }
     }
 
@@ -1059,7 +1088,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
         val code = st[0].toInt()
         val mask = m[0]; val depth = m[1]
-        if (code == 700 || code == 701) { lazo(mask, depth, st, code == 701); return }
+        if (code == 700) { lazo(mask, depth, st); return }
+        if (code == 701 || code == 702) { ritocco(mask, depth, st, code == 701); return }
         if (code == 600) {                                  // doppio tap: livello 1 tutto bianco, livello 2 tutto nero
             val x = (st[1] * mask.cols()).toInt().coerceIn(0, mask.cols() - 1)
             val y = (st[2] * mask.rows()).toInt().coerceIn(0, mask.rows() - 1)
