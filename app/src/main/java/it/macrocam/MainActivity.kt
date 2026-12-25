@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 75 · luci di nuovo visibili"
+private const val BUILD_TAG = "build 76 · foto guida sopra le maschere"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -688,7 +688,8 @@ class MainActivity : Activity() {
     private var bkMoved = false                       // il dito si è mosso abbastanza da disegnare
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
-    private var bkTint = 0                           // colore della velatura delle maschere: 0 = rosso, 1 = verde, 2 = nessuna
+    private var bkPhotoF = 0.45f                      // trasparenza della foto guida disegnata sopra le maschere
+    private lateinit var bkSliderO: BokehSlider; private lateinit var bkSliderOP: BokehSlider   // cursore O: in basso e nella finestra Paint
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private var bkContour = false
@@ -731,7 +732,6 @@ class MainActivity : Activity() {
     private lateinit var bkMinusBtn: TextView
     private lateinit var bkPlusBtn: TextView
     private lateinit var bkSizeBtn: TextView
-    private lateinit var bkTintBtn: TextView
     private lateinit var bkTopArea: FrameLayout
     private lateinit var bkSliderR: BokehSlider
     private var bkRingTol = 0.3f                      // tolleranza di rilevamento delle luci (0 = severa, 1 = larga)
@@ -1061,6 +1061,9 @@ class MainActivity : Activity() {
         stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkSliderR = BokehSlider(this, "R").apply { f = 0.3f; onChange = { v -> bkRingTol = v; bkRefreshSoon() }; visibility = View.GONE }
+        fun guida() = BokehSlider(this, "O").apply { f = bkPhotoF; onChange = { v -> bkPhotoF = v; bkCompose(null); bkView.invalidate() } }
+        bkSliderO = guida(); bkSliderOP = guida()
+        bkBox.addView(bkSliderO, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderR, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
@@ -1080,11 +1083,10 @@ class MainActivity : Activity() {
         bkMinusBtn = edBtn("").apply { bkSym(this, "−"); setOnClickListener { bkSetEraser(1) } }
         bkPlusBtn = edBtn("").apply { bkSym(this, "+"); setOnClickListener { bkSetEraser(2) } }
         bkSizeBtn = edBtn("").apply { setOnClickListener { bkToggleSize() } }
-        bkTintBtn = edBtn("Colour").apply { setOnClickListener { bkTint = (bkTint + 1) % 3; bkClosePreview(); bkApplyEditUi(); bkRequestPreview() } }
         bkLightBtn = edBtn("Lights").apply {
             setOnClickListener {
                 bkLightMode = !bkLightMode
-                if (bkLightMode) { bkRings = true; bkPeekLook() }
+                if (bkLightMode) { bkRings = true; bkEraserMode = 0; bkLevelsOpen = false; bkPeekLook(); toast("Luci: − toglie, + aggiunge") }
                 bkClosePreview(); bkApplyEditUi(); bkRequestPreview()
             }
         }
@@ -1144,11 +1146,12 @@ class MainActivity : Activity() {
                 Triple("S", bkPSizeF, { v: Float -> bkPSizeF = v; bkAimRefresh() }),
                 Triple("F", bkSoftF, { v: Float -> bkSoftF = v })))
             bkLevelsBox.addView(BokehSlider(this, lettera).apply { f = v0; onChange = { v -> imposta(v) } }, LinearLayout.LayoutParams(MP, dp(48)))
+        bkLevelsBox.addView(bkSliderOP, LinearLayout.LayoutParams(MP, dp(48)))
         val slRow = LinearLayout(this)
         slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(48), 1f))
         slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(48), 1f))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
-        for (riga in listOf<List<TextView>>(listOf(bkLassoAddBtn, bkLevelsBtn, bkPaintBtn, bkContourBtn, bkSmartBtn, bkLightBtn, bkAimBtn), listOf(bkLassoBtn, bkMinusBtn, bkPlusBtn, bkSizeBtn, bkTintBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(listOf(bkLassoAddBtn, bkLevelsBtn, bkPaintBtn, bkContourBtn, bkSmartBtn, bkLightBtn, bkAimBtn), listOf(bkLassoBtn, bkMinusBtn, bkPlusBtn, bkSizeBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2511,7 +2514,9 @@ class MainActivity : Activity() {
         val on = bkStage == 4
         bkTopBox.visibility = if (on) View.INVISIBLE else View.VISIBLE
         bkEdBar.visibility = if (on) View.VISIBLE else View.GONE
-        bkBox.visibility = if (on && bkEraserMode == 0 && bkRings) View.VISIBLE else View.GONE
+        val smartAperto = bkSmart && bkEraserMode in 1..2 && !bkLightMode
+        bkBox.visibility = if (on && !bkLevelsOpen && !smartAperto) View.VISIBLE else View.GONE
+        if (::bkSliderO.isInitialized) { bkSliderO.f = bkPhotoF; bkSliderOP.f = bkPhotoF }
         fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie maschera
         look(bkPlusBtn, bkEraserMode == 2, 0xE62E7D32.toInt())      // verde: aggiunge maschera
@@ -2527,12 +2532,11 @@ class MainActivity : Activity() {
         look(bkLassoBtn, bkEraserMode == 4, 0xE6EF6C00.toInt())
         look(bkLassoAddBtn, bkEraserMode in 5..6, if (bkEraserMode == 6) 0xE6B71C1C.toInt() else 0xE62E7D32.toInt())
         bkLassoAddBtn.text = if (bkEraserMode == 6) "Lazo−" else "Lazo+"
-        look(bkTintBtn, bkTint != 2, if (bkTint == 1) 0xE62E7D32.toInt() else 0xE6C62828.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         look(bkContourBtn, bkContour, 0xE61565C0.toInt())
         look(bkSmartBtn, bkSmart, 0xE6EF6C00.toInt())
         bkSmartBox.visibility = if (bkSmart && bkEraserMode in 1..2 && !bkLightMode) View.VISIBLE else View.GONE
-        if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings && bkEraserMode == 0) View.VISIBLE else View.GONE
+        if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings && (bkEraserMode == 0 || bkLightMode)) View.VISIBLE else View.GONE
         bkPeekLook()
         bkTopArea.minimumHeight = if (on) dp(104) else 0              // spazio sufficiente per la riga di pulsanti
         bkSizeLook()
@@ -2645,7 +2649,7 @@ class MainActivity : Activity() {
         v.bx = bkAimBx; v.by = bkAimBy; v.r = dpf(bkBrushRadiusDp())
         v.tx = bkAimBx - d * ux; v.ty = bkAimBy - d * uy               // pollice: dalla parte opposta all'aggancio
         v.hx = bkAimBx + d * ux; v.hy = bkAimBy + d * uy               // aggancio: simmetrico al pollice rispetto al pennello
-        v.col = when (bkTint) { 0 -> Color.rgb(64, 224, 255); 1 -> Color.rgb(255, 64, 255); else -> Color.WHITE }     // opposto alla velatura
+        v.col = Color.rgb(64, 224, 255)
         v.invalidate()
     }
 
@@ -3161,16 +3165,12 @@ class MainActivity : Activity() {
         cv.setMatrix(bkRot)
         if (dirty != null) cv.clipRect(dirty)
         fun velo(col: Int) = Paint().apply { colorFilter = PorterDuffColorFilter(col, PorterDuff.Mode.SRC_IN) }
-        fun tono(a: Int, forte: Boolean): Int {
-            val c = if (forte) (if (bkTint == 1) Color.rgb(0, 110, 0) else Color.rgb(130, 0, 0))
-                    else (if (bkTint == 1) Color.rgb(90, 255, 90) else Color.rgb(255, 90, 90))
-            return (c and 0x00FFFFFF) or (a shl 24)
-        }
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
         if (bkOrigView) return
-        if (bkEraserMode == 3 && !bkLightMode) l[3]?.let { g ->        // vista in bianco e nero, con il confine dei due livelli
-            cv.drawBitmap(g, 0f, 0f, Paint().apply { alpha = 225 })
-            if (bkTint != 2) l[1]?.let { cv.drawBitmap(it, 0f, 0f, velo((tono(70, false)))) }
+        val guidaSopra = Paint().apply { alpha = (bkPhotoF * 255).toInt() }
+        if (bkEraserMode == 3 && !bkLightMode) l[3]?.let { g ->        // mappa in bianco e nero, con la foto guida sopra
+            cv.drawBitmap(g, 0f, 0f, null)
+            l[0]?.let { cv.drawBitmap(it, 0f, 0f, guidaSopra) }
             l[2]?.let { m ->
                 cv.saveLayer(dirty, null)
                 val pv = velo(Color.YELLOW)
@@ -3181,15 +3181,11 @@ class MainActivity : Activity() {
             return
         }
         val lo = l[1]
-        lo?.let { cv.drawBitmap(it, 0f, 0f, velo(Color.argb(150, 105, 105, 105))) }          // area dei livelli precedenti: ingrigita
-        if (bkTint != 2) {                                       // il resto (lo sfondo dell'ultimo livello) velato di rosso o verde; con "nessuna" niente
-            cv.saveLayer(dirty, null)
-            cv.drawColor(tono(77, false))
-            val fuori = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
-            lo?.let { cv.drawBitmap(it, 0f, 0f, fuori) }
-            l[2]?.let { cv.drawBitmap(it, 0f, 0f, fuori) }       // la maschera del livello in vista resta trasparente
-            cv.restore()
-        }
+        cv.saveLayer(dirty, null)                                        // sfondo scuro fuori dalla maschera
+        cv.drawColor(Color.BLACK)
+        l[2]?.let { cv.drawBitmap(it, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }) }
+        cv.restore()
+        l[0]?.let { cv.drawBitmap(it, 0f, 0f, guidaSopra) }             // foto guida sopra le maschere
         if (bkContour) {
             // bordo = sagoma spostata di 2 px nelle quattro direzioni, meno la sagoma stessa
             val fuori = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
