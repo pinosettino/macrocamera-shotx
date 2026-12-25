@@ -992,9 +992,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /**
      * Lazo [700, 0, u, v, ...]: il contorno grossolano tracciato col dito (GrabCut: fuori = sfondo, il centro = soggetto,
-     * la fascia lungo il bordo la decidono colori e contorni). Sostituisce la maschera: dentro bianco, fuori nero.
+     * la fascia lungo il bordo la decidono colori e contorni). 700 sostituisce la maschera: dentro bianco, fuori nero.
+     * 701 (Lazo+) la estende solo dentro il nuovo giro: ciò che entra diventa bianco, il resto non cambia.
      */
-    private fun lazo(mask: Mat, depth: Mat, st: FloatArray) {
+    private fun lazo(mask: Mat, depth: Mat, st: FloatArray, aggiungi: Boolean) {
         val img = imgWork ?: return
         if (st.size < 8) return
         scoped {
@@ -1008,8 +1009,13 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val centro = mat(); Imgproc.erode(dentro, centro, track(ell(61)))
             val g = track(Mat.zeros(imgS.rows(), imgS.cols(), CvType.CV_8U))       // 0 = sfondo sicuro
             g.setTo(Scalar(2.0), largo); g.setTo(Scalar(3.0), dentro); g.setTo(Scalar(1.0), centro)
-            val n = Core.countNonZero(dentro)
-            if (n < 100 || Core.countNonZero(largo) > g.total() - 100) {
+            if (aggiungi) {                                                       // ciò che è già scelto insegna i colori del soggetto
+                val gia = mat(); Imgproc.resize(mask, gia, imgS.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                val gia8 = mat(); Core.compare(gia, Scalar(0.5), gia8, Core.CMP_GT)
+                g.setTo(Scalar(1.0), gia8)
+            }
+            val sfondo = mat(); Core.compare(g, Scalar(0.0), sfondo, Core.CMP_EQ)
+            if (Core.countNonZero(dentro) < 100 || Core.countNonZero(sfondo) < 100) {
                 fillNote = "Lazo: contorno troppo piccolo o troppo grande"
                 return@scoped
             }
@@ -1022,8 +1028,19 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
             val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val fine = mat(); guided(g01, up, 4, 1e-3, fine)
-            Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
-            mask.copyTo(depth)
+            if (!aggiungi) {
+                Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
+                mask.copyTo(depth)
+            } else {
+                val nuovo = mat(); Imgproc.threshold(fine, nuovo, 0.5, 1.0, Imgproc.THRESH_BINARY)
+                val zona = mat(); Imgproc.resize(largo, zona, mask.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                val zf = mat(); zona.convertTo(zf, CvType.CV_32F, 1.0 / 255.0, 0.0)
+                Core.multiply(nuovo, zf, nuovo)                                   // fuori dal giro non si tocca nulla
+                val prima = mat(); mask.copyTo(prima)
+                Core.max(mask, nuovo, mask)
+                val entrato = mat(); Core.subtract(mask, prima, entrato)
+                mescola(depth, entrato, 1.0)
+            }
         }
     }
 
@@ -1042,7 +1059,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
         val code = st[0].toInt()
         val mask = m[0]; val depth = m[1]
-        if (code == 700) { lazo(mask, depth, st); return }
+        if (code == 700 || code == 701) { lazo(mask, depth, st, code == 701); return }
         if (code == 600) {                                  // doppio tap: livello 1 tutto bianco, livello 2 tutto nero
             val x = (st[1] * mask.cols()).toInt().coerceIn(0, mask.cols() - 1)
             val y = (st[2] * mask.rows()).toInt().coerceIn(0, mask.rows() - 1)
