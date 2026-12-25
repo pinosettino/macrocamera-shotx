@@ -642,7 +642,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     /** Sigma di ogni cerchio dalla profondità dipinta (mp = [maschera, profondità]), divisa in 4 gradini. */
     fun preparaAnelli(fr: Frame, mp: List<Mat>) {
         val lv = Mat(); mp[1].convertTo(lv, CvType.CV_32F, -4.0, 4.0)
-        val gradini = List(6) { k -> Mat().also { if (k >= 2) Imgproc.threshold(lv, it, k - 1.5, 1.0, Imgproc.THRESH_BINARY) } }
+        val gradini = List(6) { k -> Mat().also { Imgproc.threshold(lv, it, max(0, k - 2) + 0.5, 1.0, Imgproc.THRESH_BINARY) } }
         fr.ringSig = DoubleArray(circles.size) { sigmaAt(fr, gradini, circles[it][0], circles[it][1], circles[it][2]) }
         gradini.forEach { it.release() }; lv.release()
     }
