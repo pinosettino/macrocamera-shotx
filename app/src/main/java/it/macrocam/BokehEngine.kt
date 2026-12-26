@@ -304,61 +304,8 @@ private fun guided(guide: Mat, p: Mat, r: Int, eps: Double, out: Mat) {
     }
 }
 
-/** Calcolata UNA volta: sfocatura locale propagata lungo i bordi (99 = nessuna evidenza -> sfondo). Risoluzione di lavoro. */
-private fun computeSMap(fw: Mat): Mat {
-    val sc = LAVORO / max(fw.rows(), fw.cols()).toDouble()
-    val (g, sig0, den) = stimaBlur(fw, sc, 8.0)
-    val s = Mat()
-    scoped {
-        val thr = percentilePos(den, 0.35)
-        val af = mat(); Core.compare(den, Scalar(thr), af, Core.CMP_GE)
-        val wgt = mat(); af.convertTo(wgt, CvType.CV_32F, 1.0 / 255.0, 0.0)
-        val g01 = mat(); g.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
-        val r = max(4, (0.03 * max(g.rows(), g.cols())).toInt())
-        val sw = mat(); Core.multiply(sig0, wgt, sw)
-        val num = mat(); guided(g01, sw, r, 2e-3, num)
-        val d2 = mat(); guided(g01, wgt, r, 2e-3, d2)
-        val ev = mat(); Core.compare(d2, Scalar(0.2), ev, Core.CMP_GT)
-        val dm = mat(); Core.max(d2, Scalar(0.2), dm)
-        val q = mat(); Core.divide(num, dm, q)
-        s.create(q.rows(), q.cols(), CvType.CV_32F); s.setTo(Scalar(99.0))
-        q.copyTo(s, ev)
-    }
-    g.release(); sig0.release(); den.release()
-    return s
-}
 
-private fun keepLarge(m: Mat, amin: Int, sc: Scope): Mat {
-    val labels = sc.mat(); val stats = sc.mat(); val cent = sc.mat()
-    val n = Imgproc.connectedComponentsWithStats(m, labels, stats, cent, 8, CvType.CV_32S)
-    val st = IntArray(n * 5); stats.get(0, 0, st)
-    val lab = IntArray(labels.total().toInt()); labels.get(0, 0, lab)
-    val out = ByteArray(lab.size)
-    for (i in lab.indices) if (st[lab[i] * 5 + Imgproc.CC_STAT_AREA] >= amin && lab[i] != 0) out[i] = -1
-    val res = sc.mat(); res.create(m.rows(), m.cols(), CvType.CV_8UC1); res.put(0, 0, out)
-    return res
-}
 
-/** Opacità graduale della foto a fuoco alla risoluzione di lavoro (dipende da T, costa pochi ms). Chi chiama rilascia. */
-private fun alphaWork(s: Mat, tau: Double, edge: Double = 1.0): Mat {
-    val out = Mat()
-    scoped {
-        val lo = tau * 0.6; val hi = tau * 1.4; val dd = hi - lo
-        val x = mat(); s.convertTo(x, CvType.CV_32F, -1.0 / dd, hi / dd); clip(x, 0.0, 1.0)
-        val x2 = mat(); Core.multiply(x, x, x2)
-        val t = mat(); x.convertTo(t, CvType.CV_32F, -2.0, 3.0)
-        val a = mat(); Core.multiply(x2, t, a)                        // smoothstep
-        val bin = mat(); Core.compare(a, Scalar(0.5), bin, Core.CMP_GT)
-        val kept = keepLarge(bin, 400, this)                          // via le isole piccole
-        val gate = mat()
-        Imgproc.dilate(kept, gate, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(15.0, 15.0))))
-        val gf = mat(); gate.convertTo(gf, CvType.CV_32F, 1.0 / 255.0, 0.0)
-        val gb = mat(); blur(gf, gb, 3.0)
-        val ag = mat(); Core.multiply(a, gb, ag)
-        blur(ag, out, edge); clip(out, 0.0, 1.0)                        // edge = sigma di sfumatura del bordo (1.0 = comportamento originale)
-    }
-    return out
-}
 
 /** Sfocatura gaussiana dello sfondo reale, come frazione del lato lungo di LOW (stima_blur_sfondo). */
 private fun estimateSb(fw: Mat, bg: Mat, aw: Mat): Double {
@@ -419,12 +366,9 @@ private fun convertSrgb(x: Mat, toLinear: Boolean) {
     }
 }
 
-class SmartPatch(val x: Int, val y: Int, val w: Int, val h: Int, val alpha: ByteArray)
 
 private class LvCache {
-    var masks: List<Mat>? = null
-    var tau = Double.NaN
-    var fondo: Mat? = null          // grigi dello sfondo stimati dalla profondità (null: non richiesta)
+    var mappa: Mat? = null          // profondità con i ritocchi del pennello (1 = nitido)
     val applied = ArrayList<FloatArray>()
 }
 
@@ -641,8 +585,8 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     private fun sigmaAt(fr: Frame, m: List<Mat>, cx: Double, cy: Double, r: Double): Double = fr.sig[livelloAt(m, cx, cy, r)]
 
     /** Sigma di ogni cerchio dalla profondità dipinta (mp = [maschera, profondità]), divisa in 4 gradini. */
-    fun preparaAnelli(fr: Frame, mp: List<Mat>) {
-        val lv = Mat(); mp[1].convertTo(lv, CvType.CV_32F, -4.0, 4.0)
+    fun preparaAnelli(fr: Frame, mp: Mat) {
+        val lv = Mat(); mp.convertTo(lv, CvType.CV_32F, -4.0, 4.0)
         val gradini = List(6) { k -> Mat().also { Imgproc.threshold(lv, it, max(0, k - 2) + 0.5, 1.0, Imgproc.THRESH_BINARY) } }
         fr.ringSig = DoubleArray(circles.size) { sigmaAt(fr, gradini, circles[it][0], circles[it][1], circles[it][2]) }
         gradini.forEach { it.release() }; lv.release()
@@ -870,55 +814,116 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Interfaccia per l'Activity
-// ---------------------------------------------------------------------------------------------
-/** Percorso del file di MiDaS, preparato dall'Activity (copiato dagli assets). */
-object ModelloProfondita { @Volatile var path: String? = null }
-
-private fun ell(n: Int): Mat = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(n.toDouble(), n.toDouble()))
-
 /**
- * Maschera di partenza con GrabCut: la nitidezza misurata (T) dà i semi, i colori e i contorni decidono il resto,
- * comprese le zone lisce senza texture (unghia, pelle, muri). Ritorna alpha 0..1 (1 = soggetto a fuoco) o null.
+ * Profondità con Depth Anything V2 Small (ONNX Runtime) e mappa di partenza: bianco = nitido, nero = massima
+ * sfocatura. Regola: si sfoca solo ciò che sta DIETRO il soggetto a fuoco; davanti e al suo livello resta com'è.
  */
-private fun grabAlpha(img: Mat, s: Mat, tau: Double): Mat? {
-    val out = Mat()
-    var ok = false
-    scoped {
-        val a = track(alphaWork(s, tau, 1.0))
-        val rows = s.rows(); val cols = s.cols()
-        val k = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0)))
-        val fgB = mat(); Core.compare(a, Scalar(0.9), fgB, Core.CMP_GT)
-        val fgE = mat(); Imgproc.erode(fgB, fgE, k)                              // soggetto sicuro: molto nitido
-        val misurato = mat(); Core.compare(s, Scalar(98.0), misurato, Core.CMP_LT)
-        val bgA = mat(); Core.compare(a, Scalar(0.05), bgA, Core.CMP_LT)
-        val bgB = mat(); Core.bitwise_and(bgA, misurato, bgB)
-        val bgE = mat(); Imgproc.erode(bgB, bgE, k)                              // sfondo sicuro: sfocato e con texture
-        if (Core.countNonZero(fgE) >= 200 && Core.countNonZero(bgE) >= 200) {
-            val m0 = track(Mat(rows, cols, CvType.CV_8U, Scalar(2.0)))           // 2 = probabile sfondo
-            val a5 = mat(); Core.compare(a, Scalar(0.5), a5, Core.CMP_GT)
-            m0.setTo(Scalar(3.0), a5)                                            // 3 = probabile soggetto
-            m0.setTo(Scalar(0.0), bgE); m0.setTo(Scalar(1.0), fgE)               // 0 sfondo, 1 soggetto
-            val ds = minOf(1.0, 400.0 / max(rows, cols))
-            val imgS = mat(); Imgproc.resize(img, imgS, Size(0.0, 0.0), ds, ds, Imgproc.INTER_AREA)
-            val mS = mat(); Imgproc.resize(m0, mS, imgS.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
-            Imgproc.grabCut(imgS, mS, Rect(), track(Mat()), track(Mat()), 4, Imgproc.GC_INIT_WITH_MASK)
-            val f1 = mat(); Core.compare(mS, Scalar(1.0), f1, Core.CMP_EQ)
-            val f3 = mat(); Core.compare(mS, Scalar(3.0), f3, Core.CMP_EQ)
-            val fg8 = mat(); Core.bitwise_or(f1, f3, fg8)
-            val fgf = mat(); fg8.convertTo(fgf, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val up = mat(); Imgproc.resize(fgf, up, Size(cols.toDouble(), rows.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
-            val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            guided(g01, up, 4, 1e-3, out)                                        // riporta il bordo sul contorno vero
-            clip(out, 0.0, 1.0)
-            ok = true
+object ModelloProfondita {
+    @Volatile var contesto: android.content.Context? = null
+    private const val NOME = "depth.onnx"
+    private const val LATO = 518
+
+    private fun file(): java.io.File {
+        val c = contesto ?: throw IllegalStateException("contesto mancante")
+        val f = java.io.File(c.filesDir, NOME)
+        val atteso = 99373606L
+        if (f.length() != atteso) {                      // prima volta: copia dagli assets
+            java.io.File(c.filesDir, "midas.onnx").delete()
+            val tmp = java.io.File(c.filesDir, "$NOME.tmp")
+            c.assets.open(NOME).use { i -> tmp.outputStream().use { i.copyTo(it) } }
+            if (!tmp.renameTo(f)) throw java.io.IOException("copia del modello non riuscita")
         }
+        return f
     }
-    if (!ok) { out.release(); return null }
-    return out
+
+    /** img BGR 8 bit; ritorna la disparità (alta = vicino) alla stessa dimensione. */
+    private fun disparita(img: Mat): FloatArray {
+        val rgb = Mat(); val small = Mat()
+        Imgproc.cvtColor(img, rgb, Imgproc.COLOR_BGR2RGB)
+        Imgproc.resize(rgb, small, Size(LATO.toDouble(), LATO.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        val px = ByteArray(LATO * LATO * 3); small.get(0, 0, px)
+        rgb.release(); small.release()
+        val media = floatArrayOf(0.485f, 0.456f, 0.406f); val dev = floatArrayOf(0.229f, 0.224f, 0.225f)
+        val n = LATO * LATO
+        val buf = java.nio.ByteBuffer.allocateDirect(n * 3 * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+        for (c in 0..2) for (i in 0 until n) buf.put(((px[i * 3 + c].toInt() and 255) / 255f - media[c]) / dev[c])
+        buf.rewind()
+        val y = FloatArray(n)
+        val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
+        ai.onnxruntime.OrtSession.SessionOptions().use { opt ->
+            opt.setIntraOpNumThreads(4)
+            env.createSession(file().absolutePath, opt).use { s ->
+                ai.onnxruntime.OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, LATO.toLong(), LATO.toLong())).use { t ->
+                    s.run(mapOf(s.inputNames.first() to t)).use { r -> (r.get(0) as ai.onnxruntime.OnnxTensor).floatBuffer.get(y) }
+                }
+            }
+        }
+        val m = Mat(LATO, LATO, CvType.CV_32F); m.put(0, 0, y)
+        val big = Mat(); Imgproc.resize(m, big, img.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        val out = FloatArray(img.rows() * img.cols()); big.get(0, 0, out)
+        m.release(); big.release()
+        return out
+    }
+
+    private fun quantile(v: FloatArray, q: Double): Float {
+        val s = v.copyOf(); s.sort()
+        return s[((s.size - 1) * q).toInt()]
+    }
+
+    fun mappa(img: Mat): Mat {
+        val d = disparita(img)
+        val w = img.cols(); val h = img.rows(); val n = w * h
+        val lo = quantile(d, 0.01); val scala = max(1e-6, (quantile(d, 0.99) - lo).toDouble()).toFloat()
+        for (i in 0 until n) d[i] = ((d[i] - lo) / scala).coerceIn(0f, 1f)
+        val out = Mat(h, w, CvType.CV_32F)
+        scoped {
+            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
+            // piano di fuoco: distanza tipica dei punti più nitidi, con preferenza per il centro
+            val gf = mat(); gr.convertTo(gf, CvType.CV_32F)
+            val q = mat(); blur(gf, q, 0.8)
+            val l = mat(); Imgproc.Laplacian(q, l, CvType.CV_32F, 3); Core.absdiff(l, Scalar(0.0), l)
+            val sh = mat(); blur(l, sh, 4.0)
+            val peso = FloatArray(n); sh.get(0, 0, peso)
+            for (i in 0 until n) {
+                val dx = (i % w - w / 2.0) / (w / 3.0); val dy = (i / w - h * 0.45) / (h * 0.32)
+                peso[i] *= Math.exp(-(dx * dx + dy * dy)).toFloat()
+            }
+            val soglia = quantile(peso, 0.96)
+            val nitidi = d.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray()
+            val f0 = quantile(if (nitidi.isEmpty()) d else nitidi, 0.5)
+            val r = max(0.05, (f0 - quantile(d, 0.03)).toDouble()).toFloat()
+            val crudo = FloatArray(n) { ((f0 - d[it] - 0.2f * r) / (0.6f * r)).coerceIn(0f, 1f) }   // 0 nitido, 1 sfocato
+            val cm = mat(); cm.create(h, w, CvType.CV_32F); cm.put(0, 0, crudo)
+            val lev = mat(); blur(cm, lev, 2.0); Core.min(lev, cm, lev)
+            // fili sottili chiari collegati al soggetto: la rete (518 px) non li vede, si recuperano dalla foto
+            val ell7 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0)))
+            val ell5 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0)))
+            val ell3 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
+            val th = mat(); Imgproc.morphologyEx(gr, th, Imgproc.MORPH_TOPHAT, ell7)
+            val fili = mat(); Imgproc.threshold(th, fili, 22.0, 255.0, Imgproc.THRESH_BINARY)
+            val lv = FloatArray(n); lev.get(0, 0, lv)
+            val vicino = mat(); vicino.create(h, w, CvType.CV_8U)
+            vicino.put(0, 0, ByteArray(n) { if (d[it] > f0 - 0.12f) -1 else 0 })
+            Imgproc.dilate(vicino, vicino, ell3)
+            val netto = mat(); netto.create(h, w, CvType.CV_8U)
+            netto.put(0, 0, ByteArray(n) { if (lv[it] < 0.075f) -1 else 0 })
+            val seme = mat(); Core.bitwise_and(netto, vicino, seme)
+            val ammessi = mat(); Core.bitwise_or(fili, seme, ammessi)
+            val cresce = mat(); seme.copyTo(cresce)
+            for (i in 0 until 60) { Imgproc.dilate(cresce, cresce, ell5); Core.bitwise_and(cresce, ammessi, cresce) }
+            val presi = mat(); Core.bitwise_and(cresce, fili, presi)
+            Imgproc.dilate(presi, presi, ell3)
+            val pf = mat(); presi.convertTo(pf, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val prot = mat(); blur(pf, prot, 0.8)
+            prot.convertTo(prot, CvType.CV_32F, -1.3, 1.0); clip(prot, 0.0, 1.0)      // 1 - protezione
+            Core.multiply(lev, prot, lev)
+            lev.convertTo(out, CvType.CV_32F, -1.0, 1.0)                             // bianco = nitido
+        }
+        return out
+    }
 }
+
+
 
 class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) {
     var failReason = ""
@@ -926,10 +931,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var pf: Mat? = null
     private var pb: Mat? = null
     private var wPrev = DoubleArray(6)
-    private var sMap: Mat? = null
+    private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
-    private var gcAlpha: Mat? = null                      // ultima maschera GrabCut
-    private var gcTau = Double.NaN                        // T (quantizzato) a cui si riferisce
     private var sbFrac = 0.006
     private var comp: Composer? = null
 
@@ -938,56 +941,29 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     /** Cursore M0 (0..1) -> sigma di sfumatura del contorno del soggetto (px di lavoro). Quadratico: più fine vicino a 0. */
     private fun edge0Sigma(v: Double): Double = 1.0 + EDGE0_MAX * v * v
 
-    /** Maschera di partenza: GrabCut (calcolato solo quando T cambia, poi in cache); se non riesce, la sola nitidezza. */
-    private fun alphaGrab(s: Mat, tau: Double, edge: Double): Mat {
-        val tq = Math.round(tau * 20.0) / 20.0
-        val img = imgWork
-        if (img != null && gcTau != tq) {
-            val g = try { grabAlpha(img, s, tq) } catch (t: Throwable) { android.util.Log.e("Bokeh", "grabCut", t); null }
-            gcAlpha?.release(); gcAlpha = g; gcTau = tq
-        }
-        val base = gcAlpha ?: return alphaWork(s, tau, edge)
-        val out = Mat(); blur(base, out, edge); clip(out, 0.0, 1.0)
-        return out
-    }
 
     // Cache delle 6 maschere dei livelli: dopo un nuovo tratto si applica solo quel tratto, non si rifanno tutti da capo.
     @Volatile var ringCount = -1                      // luci rilevate nell'ultima anteprima con gli anelli
     private val lvView = LvCache()                    // maschere per livello a bordo quasi netto: la sfumatura M si aggiunge dopo (ammorbidisci)
 
-    /**
-     * Due mappe: [0] maschera 0/1 (1 = livello 1, 0 = livello 2, l'inverso), [1] profondità dipinta (bianco 1 = nitido,
-     * nero 0 = massima sfocatura). Partenza: soggetto stimato (T) bianco, resto nero. Copie: chi le riceve le rilascia.
-     */
-    private fun makeAssign(s: Mat, tau: Double, strokes: List<FloatArray>?): List<Mat> {
+    /** Stima automatica più i tratti del pennello. Copia: chi la riceve la rilascia. */
+    private fun makeAssign(strokes: List<FloatArray>?): Mat {
         val cache = lvView
-        val tq = Math.round(tau * 20.0) / 20.0
+        val base = auto ?: throw IllegalStateException("mappa mancante")
         val st = strokes.orEmpty()
-        var cur = cache.masks
-        val valida = cur != null && cache.tau == tq && cache.applied.size <= st.size &&
-            cache.applied.indices.all { cache.applied[it] === st[it] }
-        if (!valida) {
-            cur?.forEach { it.release() }
-            cache.fondo?.release(); cache.fondo = null
-            val aw = alphaGrab(s, tau, 1.0)
-            val mask = Mat(); Imgproc.threshold(aw, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
-            val depth = Mat(); aw.convertTo(depth, CvType.CV_32F); aw.release(); clip(depth, 0.0, 1.0)
-            cur = listOf(mask, depth)
-            cache.masks = cur; cache.tau = tq; cache.applied.clear()
+        var cur = cache.mappa
+        if (cur == null || cache.applied.size > st.size || !cache.applied.indices.all { cache.applied[it] === st[it] }) {
+            cur?.release()
+            cur = base.clone(); cache.mappa = cur; cache.applied.clear()
         }
         val m = cur!!
-        try {
-            for (i in cache.applied.size until st.size) { applicaConProfondita(cache, m, st[i]); cache.applied.add(st[i]) }
-        } catch (t: Throwable) {
-            m.forEach { it.release() }; cache.masks = null; cache.applied.clear()      // cache incoerente: si rifà da capo
-            throw t
-        }
-        return m.map { it.clone() }
+        for (i in cache.applied.size until st.size) { applicaTratto(m, st[i], STROKE_SOFT); cache.applied.add(st[i]) }
+        return m.clone()
     }
 
     /** Profondità -> scena continua 0 (nitido) .. 4 (massima sfocatura), con il bordo ammorbidito da M. */
-    private fun ammorbidisci(raw: List<Mat>, lm: DoubleArray): Lv {
-        val lev = Mat(); raw[1].convertTo(lev, CvType.CV_32F, -4.0, 4.0)
+    private fun ammorbidisci(mappa: Mat, lm: DoubleArray): Lv {
+        val lev = Mat(); mappa.convertTo(lev, CvType.CV_32F, -4.0, 4.0)
         val tot = edge0Sigma(lm[2].coerceIn(0.0, 1.0))
         val scene = Mat(); blurWide(lev, scene, Math.sqrt(max(0.0, tot * tot - 1.0))); clip(scene, 0.0, 4.0)
         lev.release()
@@ -995,87 +971,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return Lv(bg1, scene, null, null, null, null, null)
     }
 
-    /**
-     * Lazo [700, 0, u, v, ...]: il contorno grossolano tracciato col dito (GrabCut: fuori = sfondo, il centro = soggetto,
-     * la fascia lungo il bordo la decidono colori e contorni). Sostituisce la maschera: dentro bianco, fuori nero.
-     */
-    private fun lazo(mask: Mat, depth: Mat, st: FloatArray) {
-        val img = imgWork ?: return
-        if (st.size < 8) return
-        scoped {
-            val ds = minOf(1.0, 500.0 / max(img.rows(), img.cols()))
-            val imgS = mat(); Imgproc.resize(img, imgS, Size(0.0, 0.0), ds, ds, Imgproc.INTER_AREA)
-            val punti = Array((st.size - 2) / 2) { Point(st[2 + 2 * it].toDouble() * imgS.cols(), st[3 + 2 * it].toDouble() * imgS.rows()) }
-            val poli = track(MatOfPoint(*punti))
-            val dentro = track(Mat.zeros(imgS.rows(), imgS.cols(), CvType.CV_8U))
-            Imgproc.fillPoly(dentro, listOf(poli), Scalar(255.0))
-            val largo = mat(); Imgproc.dilate(dentro, largo, track(ell(11)))
-            val centro = mat(); Imgproc.erode(dentro, centro, track(ell(61)))
-            val g = track(Mat.zeros(imgS.rows(), imgS.cols(), CvType.CV_8U))       // 0 = sfondo sicuro
-            g.setTo(Scalar(2.0), largo); g.setTo(Scalar(3.0), dentro); g.setTo(Scalar(1.0), centro)
-            val sfondo = mat(); Core.compare(g, Scalar(0.0), sfondo, Core.CMP_EQ)
-            if (Core.countNonZero(dentro) < 100 || Core.countNonZero(sfondo) < 100) {
-                fillNote = "Lazo: contorno troppo piccolo o troppo grande"
-                return@scoped
-            }
-            Imgproc.grabCut(imgS, g, Rect(), track(Mat()), track(Mat()), 6, Imgproc.GC_INIT_WITH_MASK)
-            val s1 = mat(); Core.compare(g, Scalar(1.0), s1, Core.CMP_EQ)
-            val s3 = mat(); Core.compare(g, Scalar(3.0), s3, Core.CMP_EQ)
-            val fg = mat(); Core.bitwise_or(s1, s3, fg)
-            val p = mat(); fg.convertTo(p, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val up = mat(); Imgproc.resize(p, up, mask.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
-            val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val fine = mat(); guided(g01, up, 4, 1e-3, fine)
-            Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
-        }
-    }
 
-    /**
-     * Ritocco locale [701 o 702, 0, u, v, ...]: ricalcola il bordo solo dentro il giro, alla risoluzione di lavoro,
-     * imparando i colori da ciò che sta attorno. 701 (Lazo+) può solo aggiungere, 702 (Lazo−) può solo togliere.
-     */
-    private fun ritocco(mask: Mat, depth: Mat, st: FloatArray, aggiungi: Boolean) {
-        val img = imgWork ?: return
-        if (st.size < 8) return
-        scoped {
-            val punti = Array((st.size - 2) / 2) { Point(st[2 + 2 * it].toDouble() * mask.cols(), st[3 + 2 * it].toDouble() * mask.rows()) }
-            val poli = track(MatOfPoint(*punti))
-            val box = Imgproc.boundingRect(poli)
-            val margine = max(24, (0.35 * max(box.width, box.height)).toInt())
-            val x0 = max(0, box.x - margine); val y0 = max(0, box.y - margine)
-            val x1 = minOf(mask.cols(), box.x + box.width + margine); val y1 = minOf(mask.rows(), box.y + box.height + margine)
-            if (x1 - x0 < 8 || y1 - y0 < 8) return@scoped
-            val zona = Rect(x0, y0, x1 - x0, y1 - y0)
-            val intero = track(Mat.zeros(mask.rows(), mask.cols(), CvType.CV_8U))
-            Imgproc.fillPoly(intero, listOf(poli), Scalar(255.0))
-            val dentro = track(intero.submat(zona))
-            val cur = track(mask.submat(zona))
-            val scelto = mat(); Core.compare(cur, Scalar(0.5), scelto, Core.CMP_GT)
-            val g = track(Mat.zeros(zona.height, zona.width, CvType.CV_8U))       // fuori dal giro: certo (0 o 1)
-            g.setTo(Scalar(1.0), scelto)
-            g.setTo(Scalar(if (aggiungi) 3.0 else 2.0), dentro)                   // dentro: probabile
-            val certo = mat(); Core.compare(g, Scalar(if (aggiungi) 0.0 else 1.0), certo, Core.CMP_EQ)
-            val ris = mat()
-            if (Core.countNonZero(certo) < 50) {
-                // niente attorno da cui imparare: si riempie (o si svuota) esattamente il giro
-                dentro.copyTo(ris)
-                if (!aggiungi) Core.bitwise_not(ris, ris)
-            } else {
-                Imgproc.grabCut(track(img.submat(zona)), g, Rect(), track(Mat()), track(Mat()), 5, Imgproc.GC_INIT_WITH_MASK)
-                val s1 = mat(); Core.compare(g, Scalar(1.0), s1, Core.CMP_EQ)
-                val s3 = mat(); Core.compare(g, Scalar(3.0), s3, Core.CMP_EQ)
-                Core.bitwise_or(s1, s3, ris)
-            }
-            val nuovo = mat(); ris.convertTo(nuovo, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val prima = mat(); cur.copyTo(prima)
-            val unito = mat()
-            if (aggiungi) Core.max(cur, nuovo, unito) else Core.min(cur, nuovo, unito)
-            unito.copyTo(cur, dentro)                                             // fuori dal giro non si tocca nulla
-            val cambiato = mat(); Core.absdiff(cur, prima, cambiato)
-            mescola(track(depth.submat(zona)), cambiato, if (aggiungi) 1.0 else 0.0)
-        }
-    }
 
     /** v = a*tone + (1-a)*v */
     private fun mescola(v: Mat, a: Mat, tone: Double) {
@@ -1085,239 +981,22 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
-    private var disp: Mat? = null                         // mappa di MiDaS (valori alti = vicino), calcolata una volta sola
 
-    /**
-     * Stima la profondità (codice 800) e, dopo, la mantiene: ciò che un ritocco fa uscire dalla maschera prende la
-     * profondità stimata in quel punto, ciò che entra diventa bianco. Il resto dello sfondo non cambia.
-     */
-    private fun applicaConProfondita(cache: LvCache, m: List<Mat>, st: FloatArray) {
-        val code = st[0].toInt()
-        val mask = m[0]; val depth = m[1]
-        if (code == 800) {
-            val g = try { grigiDaProfondita(mask) } catch (t: Throwable) {
-                android.util.Log.e("Bokeh", "profondità", t); fillNote = "Depth: ${t.message ?: t.javaClass.simpleName}"; return
-            }
-            cache.fondo?.release(); cache.fondo = g
-            scoped {
-                val fuori = mat(); Core.compare(mask, Scalar(0.5), fuori, Core.CMP_LE)
-                depth.setTo(Scalar(1.0)); g.copyTo(depth, fuori)
-            }
-            return
-        }
-        val maschera = code == 1 || code == -1 || code == 21 || code == -21 || code in 700..702
-        if (!maschera) { applicaTratto(m, st, STROKE_SOFT); return }
+
+
+
+    /** Pennello [502, raggio, tono, morbidezza, punti...]. I codici 410/411 (luci) non toccano la mappa. */
+    private fun applicaTratto(depth: Mat, st: FloatArray, sg: Double) {
+        if (st[0].toInt() != 502 || st.size < 6) return
         scoped {
-            val prima = mat(); mask.copyTo(prima)
-            applicaTratto(m, st, STROKE_SOFT)
-            val era = mat(); Core.compare(prima, Scalar(0.5), era, Core.CMP_GT)
-            val ora = mat(); Core.compare(mask, Scalar(0.5), ora, Core.CMP_GT)
-            val no = mat(); Core.bitwise_not(ora, no)
-            val uscito = mat(); Core.bitwise_and(era, no, uscito)
-            val non = mat(); Core.bitwise_not(era, non)
-            val entrato = mat(); Core.bitwise_and(ora, non, entrato)
-            depth.setTo(Scalar(1.0), entrato)
-            val f = cache.fondo
-            if (f != null) f.copyTo(depth, uscito) else depth.setTo(Scalar(0.0), uscito)
+            val a = track(Mat.zeros(depth.rows(), depth.cols(), CvType.CV_32F))
+            val rad = st[1] * max(depth.cols(), depth.rows()).toDouble()
+            stamp(a, st, 4, st[1], sg + st[3] * 0.6 * rad, 1.0)
+            mescola(depth, a, st[2].toDouble())
         }
     }
 
-    /** MiDaS small con il modulo dnn di OpenCV. */
-    private fun calcolaDisparita(img: Mat): Mat {
-        val path = ModelloProfondita.path ?: throw IllegalStateException("modello mancante")
-        val out = Mat()
-        scoped {
-            val rgb = mat(); Imgproc.cvtColor(img, rgb, Imgproc.COLOR_BGR2RGB)
-            val small = mat(); Imgproc.resize(rgb, small, Size(256.0, 256.0), 0.0, 0.0, Imgproc.INTER_CUBIC)
-            val f = mat(); small.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0, 0.0)
-            Core.subtract(f, Scalar(0.485, 0.456, 0.406), f)
-            Core.divide(f, Scalar(0.229, 0.224, 0.225), f)
-            val net = org.opencv.dnn.Dnn.readNetFromONNX(path)
-            net.setInput(track(org.opencv.dnn.Dnn.blobFromImage(f)))
-            val y = track(net.forward())
-            val piana = track(y.reshape(1, intArrayOf(256, 256)))
-            Imgproc.resize(piana, out, img.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        }
-        return out
-    }
 
-    /** Sfondo in grigi: 0 = il più lontano, 0.75 = il più vicino (mai bianco, riservato al soggetto). */
-    private fun grigiDaProfondita(mask: Mat): Mat {
-        val img = imgWork ?: throw IllegalStateException("immagine mancante")
-        val d = disp ?: calcolaDisparita(img).also { disp = it }
-        val out = Mat()
-        scoped {
-            val dentro = mat(); Core.compare(mask, Scalar(0.5), dentro, Core.CMP_GT)
-            // attorno al soggetto la mappa "sbava": nella fascia esterna si usa la profondità dello sfondo vicino
-            val largo = mat(); Imgproc.dilate(dentro, largo, track(ell(21)))
-            val fuori = mat(); Core.bitwise_not(largo, fuori)
-            val peso = mat(); fuori.convertTo(peso, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val num = mat(); Core.multiply(d, peso, num); blur(num, num, 25.0)
-            val den = mat(); blur(peso, den, 25.0); Core.add(den, Scalar(1e-4), den)
-            val pieno = mat(); Core.divide(num, den, pieno)
-            val soloMaschera = mat(); Core.bitwise_not(dentro, soloMaschera)
-            val fascia = mat(); Core.bitwise_and(largo, soloMaschera, fascia)
-            val c = mat(); d.copyTo(c); pieno.copyTo(c, fascia)
-            // scala sulle sole distanze dello sfondo (percentili 3 e 97)
-            val n = c.rows() * c.cols()
-            val v = FloatArray(n); c.get(0, 0, v)
-            val m = ByteArray(n); dentro.get(0, 0, m)
-            val bg = FloatArray(n - Core.countNonZero(dentro))
-            var j = 0
-            for (i in 0 until n) if (m[i].toInt() == 0 && j < bg.size) bg[j++] = v[i]
-            bg.sort()
-            if (bg.size < 100) throw IllegalStateException("la maschera copre tutta la foto")
-            val lo = bg[(bg.size * 3L / 100).toInt()]; val hi = bg[(bg.size * 97L / 100).toInt()]
-            val span = max(1e-3, (hi - lo).toDouble()).toFloat()
-            val g = FloatArray(n) { 0.75f * Math.pow(((v[it] - lo) / span).coerceIn(0f, 1f).toDouble(), 0.7).toFloat() }
-            out.create(c.rows(), c.cols(), CvType.CV_32F); out.put(0, 0, g)
-            blur(out, out, 2.0)
-        }
-        return out
-    }
-
-    /**
-     * Codici: ±1 (±21 smart) maschera; 500/501/502 pennello grigio limitato a maschera / inversa / libero
-     * [codice, raggio, tono, morbidezza, punti...]; 600 doppio tap [600, u, v]; 410/411 luci.
-     */
-    private fun applicaTratto(m: List<Mat>, st: FloatArray, sg: Double) {
-        val code = st[0].toInt()
-        val mask = m[0]; val depth = m[1]
-        if (code == 700) { lazo(mask, depth, st); return }
-        if (code == 701 || code == 702) { ritocco(mask, depth, st, code == 701); return }
-        if (code == 600) {                                  // doppio tap: livello 1 tutto bianco, livello 2 tutto nero
-            val x = (st[1] * mask.cols()).toInt().coerceIn(0, mask.cols() - 1)
-            val y = (st[2] * mask.rows()).toInt().coerceIn(0, mask.rows() - 1)
-            val uno = mask.get(y, x)[0] > 0.5
-            scoped {
-                val sel = mat(); Core.compare(mask, Scalar(0.5), sel, if (uno) Core.CMP_GT else Core.CMP_LE)
-                depth.setTo(Scalar(if (uno) 1.0 else 0.0), sel)
-            }
-            return
-        }
-        if (code in 500..502) {
-            if (st.size < 6) return
-            scoped {
-                val a = track(Mat.zeros(mask.rows(), mask.cols(), CvType.CV_32F))
-                val rad = st[1] * max(mask.cols(), mask.rows()).toDouble()
-                stamp(a, st, 4, st[1], sg + st[3] * 0.6 * rad, 1.0)
-                if (code == 500) Core.multiply(a, mask, a)
-                if (code == 501) { val inv = mat(); mask.convertTo(inv, CvType.CV_32F, -1.0, 1.0); Core.multiply(a, inv, a) }
-                mescola(depth, a, st[2].toDouble())
-            }
-            return
-        }
-        val ac = abs(code); val smart = ac == 21
-        if ((ac != 1 && ac != 21) || st.size < (if (smart) 5 else 4)) return
-        val v = if (code > 0) 1.0 else 0.0
-        scoped {
-            val prima = mat(); mask.copyTo(prima)
-            val im = imgWork
-            if (smart && im != null) stampSmart(mask, im, st, 3, st[1], sg, v, st[2].toDouble()) else stamp(mask, st, 2, st[1], sg, v)
-            // ciò che entra nel livello 1 diventa bianco, ciò che ne esce diventa nero
-            val diff = mat(); Core.absdiff(mask, prima, diff)
-            mescola(depth, diff, v)
-        }
-    }
-
-    /**
-     * Pennello intelligente: dentro il disco del pennello prende solo i pixel simili al colore sotto il dito
-     * (distanza Lab) e collegati al punto toccato, così il tratto si ferma sui contorni netti.
-     */
-    private fun stampSmart(dst: Mat, img: Mat, st: FloatArray, first: Int, radFrac: Float, sg: Double, value: Double, tol: Double = SNAP_TOL) {
-        val wpx = dst.cols(); val hpx = dst.rows()
-        if (img.cols() != wpx || img.rows() != hpx) { stamp(dst, st, first, radFrac, sg, value); return }
-        val rad = max(2.0, radFrac.toDouble() * max(wpx, hpx))
-        val pts = ArrayList<DoubleArray>()
-        var i = first
-        while (i + 1 < st.size) { pts.add(doubleArrayOf(st[i] * wpx.toDouble(), st[i + 1] * hpx.toDouble())); i += 2 }
-        if (pts.isEmpty()) return
-        val bx0 = pts.minOf { it[0] }; val bx1 = pts.maxOf { it[0] }; val by0 = pts.minOf { it[1] }; val by1 = pts.maxOf { it[1] }
-        val rx0 = max(0, (bx0 - rad).toInt() - 3); val ry0 = max(0, (by0 - rad).toInt() - 3)
-        val rx1 = minOf(wpx, (bx1 + rad).toInt() + 4); val ry1 = minOf(hpx, (by1 + rad).toInt() + 4)
-        if (rx1 - rx0 < 4 || ry1 - ry0 < 4) return
-        val rect = Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)
-        scoped {
-            val lab8 = mat(); Imgproc.cvtColor(track(img.submat(rect)), lab8, Imgproc.COLOR_BGR2Lab)
-            val lab = mat(); lab8.convertTo(lab, CvType.CV_32FC3)
-            val region = track(Mat.zeros(rect.height, rect.width, CvType.CV_8U))
-            var ref: DoubleArray? = null
-            fun campiona(px: Double, py: Double) {
-                val cx = px - rx0; val cy = py - ry0
-                val wx0 = max(0, floor(cx - rad).toInt()); val wy0 = max(0, floor(cy - rad).toInt())
-                val wx1 = minOf(rect.width, ceil(cx + rad).toInt() + 1); val wy1 = minOf(rect.height, ceil(cy + rad).toInt() + 1)
-                if (wx1 - wx0 < 2 || wy1 - wy0 < 2) return
-                val win = Rect(wx0, wy0, wx1 - wx0, wy1 - wy0)
-                // colore sotto il dito: media 5x5 al centro, poi media mobile lungo il tratto
-                val c0x = max(0, cx.toInt() - 2); val c0y = max(0, cy.toInt() - 2)
-                val mc = Core.mean(track(lab.submat(Rect(c0x, c0y, minOf(5, rect.width - c0x), minOf(5, rect.height - c0y))))).`val`
-                val r0 = ref
-                // Il riferimento nasce dal primo punto e si adatta solo a variazioni lente (ombre, sfumature):
-                // se il dito passa su un'altra zona, il riferimento non la "impara" e quella zona non viene dipinta.
-                val nr = if (r0 == null) doubleArrayOf(mc[0], mc[1], mc[2]) else {
-                    val d = Math.sqrt((mc[0] - r0[0]) * (mc[0] - r0[0]) + (mc[1] - r0[1]) * (mc[1] - r0[1]) + (mc[2] - r0[2]) * (mc[2] - r0[2]))
-                    if (d <= tol * 0.5) doubleArrayOf(0.9 * r0[0] + 0.1 * mc[0], 0.9 * r0[1] + 0.1 * mc[1], 0.9 * r0[2] + 0.1 * mc[2]) else r0
-                }
-                ref = nr
-                val diff = mat(); Core.absdiff(track(lab.submat(win)), Scalar(nr[0], nr[1], nr[2]), diff)
-                val sq = mat(); Core.multiply(diff, diff, sq)
-                val ch = ArrayList<Mat>(); Core.split(sq, ch); ch.forEach { track(it) }
-                val d2 = mat(); Core.add(ch[0], ch[1], d2); Core.add(d2, ch[2], d2)
-                val ok = mat(); Core.compare(d2, Scalar(tol * tol), ok, Core.CMP_LE)
-                val disc = track(Mat.zeros(win.height, win.width, CvType.CV_8U))
-                Imgproc.circle(disc, Point(cx - wx0, cy - wy0), rad.roundToInt(), Scalar(255.0), -1)
-                val sel = mat(); Core.bitwise_and(ok, disc, sel)
-                val lbl = mat(); Imgproc.connectedComponents(sel, lbl, 8, CvType.CV_32S)
-                val lab0 = lbl.get((cy - wy0).toInt().coerceIn(0, win.height - 1), (cx - wx0).toInt().coerceIn(0, win.width - 1))[0]
-                if (lab0 > 0) {                                  // solo la parte connessa al punto sotto il dito
-                    val keep = mat(); Core.compare(lbl, Scalar(lab0), keep, Core.CMP_EQ)
-                    val rw = track(region.submat(win)); Core.bitwise_or(rw, keep, rw)
-                }
-            }
-            val passo = max(1.0, rad * 0.5)
-            var pa: DoubleArray? = null
-            for (p in pts) {
-                val q = pa
-                if (q != null) {
-                    val n = max(1, ceil(Math.hypot(p[0] - q[0], p[1] - q[1]) / passo).toInt())
-                    for (j in 1..n) campiona(q[0] + (p[0] - q[0]) * j / n, q[1] + (p[1] - q[1]) * j / n)
-                } else campiona(p[0], p[1])
-                pa = p
-            }
-            val rf = mat(); region.convertTo(rf, CvType.CV_32F, 1.0 / 255.0, 0.0)
-            val sm = mat(); blur(rf, sm, minOf(sg, 1.5))
-            val sub = track(dst.submat(rect))
-            val inv = mat(); sm.convertTo(inv, CvType.CV_32F, -1.0, 1.0)
-            Core.multiply(sub, inv, sub)
-            if (value > 0.0) { val v = mat(); sm.convertTo(v, CvType.CV_32F, value, 0.0); Core.add(sub, v, sub) }
-        }
-    }
-
-    /** Anteprima in diretta del tratto SMART in corso: stessa funzione del risultato finale, su una maschera vuota. */
-    fun smartPreview(st: FloatArray): SmartPatch? {
-        val im = imgWork ?: return null
-        if (st.size < 5) return null
-        val wpx = im.cols(); val hpx = im.rows()
-        val d = Mat.zeros(hpx, wpx, CvType.CV_32F)
-        try {
-            stampSmart(d, im, st, 3, st[1], 1.0, 1.0, st[2].toDouble())
-            val rad = max(2.0, st[1].toDouble() * max(wpx, hpx))
-            var x0 = Double.MAX_VALUE; var y0 = Double.MAX_VALUE; var x1 = -Double.MAX_VALUE; var y1 = -Double.MAX_VALUE
-            var i = 3
-            while (i + 1 < st.size) {
-                val px = st[i] * wpx.toDouble(); val py = st[i + 1] * hpx.toDouble()
-                x0 = minOf(x0, px); x1 = maxOf(x1, px); y0 = minOf(y0, py); y1 = maxOf(y1, py); i += 2
-            }
-            val rx0 = max(0, (x0 - rad).toInt() - 4); val ry0 = max(0, (y0 - rad).toInt() - 4)
-            val rx1 = minOf(wpx, (x1 + rad).toInt() + 5); val ry1 = minOf(hpx, (y1 + rad).toInt() + 5)
-            if (rx1 - rx0 < 2 || ry1 - ry0 < 2) return null
-            val sub = d.submat(Rect(rx0, ry0, rx1 - rx0, ry1 - ry0))
-            val u8 = Mat(); sub.convertTo(u8, CvType.CV_8U, 255.0, 0.0)
-            val bytes = ByteArray(u8.total().toInt()); u8.get(0, 0, bytes)
-            u8.release(); sub.release()
-            return SmartPatch(rx0, ry0, rx1 - rx0, ry1 - ry0, bytes)
-        } finally { d.release() }
-    }
 
     /** Dipinge un tratto su dst portandolo verso 'value'. I punti partono da st[first]; sg sfuma il bordo. */
     private fun stamp(dst: Mat, st: FloatArray, first: Int, radFrac: Float, sg: Double, value: Double) {
@@ -1410,12 +1089,18 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             wPrev = w
             val fw = Mat()
             warpBand(f, w, 1.0, 0, 0, b.cols(), b.rows(), fw, Imgproc.INTER_LANCZOS4)
-            val s = computeSMap(fw)
-            sMap = s
-            imgWork = Mat().also { Imgproc.resize(fw, it, Size(s.cols().toDouble(), s.rows().toDouble()), 0.0, 0.0, Imgproc.INTER_AREA) }
-            val aw1 = alphaWork(s, 1.0)                         // stima dello sfondo con T=1.0 come nel codice originale
-            sbFrac = estimateSb(fw, b, aw1)
-            aw1.release(); fw.release()
+            val k = minOf(1.0, 1000.0 / max(fw.cols(), fw.rows()))
+            val lavoro = Size(Math.round(fw.cols() * k).toDouble(), Math.round(fw.rows() * k).toDouble())
+            val img = Mat(); Imgproc.resize(fw, img, lavoro, 0.0, 0.0, Imgproc.INTER_AREA)
+            imgWork = img
+            auto = try { ModelloProfondita.mappa(img) } catch (t: Throwable) {
+                android.util.Log.e("Bokeh", "profondità", t)
+                fillNote = "Profondità non disponibile: ${t.message ?: t.javaClass.simpleName}"
+                Mat(img.rows(), img.cols(), CvType.CV_32F, Scalar(1.0))        // tutto nitido: si può usare il pennello
+            }
+            val nitido = Mat(); Imgproc.threshold(auto!!, nitido, 0.75, 1.0, Imgproc.THRESH_BINARY)
+            sbFrac = estimateSb(fw, b, nitido)
+            nitido.release(); fw.release()
             comp = Composer(f, b, w, sbFrac)
             val scala = 1.0 / sqrt(abs(w[0] * w[4] - w[1] * w[3]))
             diag = String.format(java.util.Locale.US, "Sfondo già sfocato ≈ %.1f%% del lato · scala %.3f · anteprima %d×%d",
@@ -1431,35 +1116,23 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
      *  Le maschere sono a bordo netto, nel canale alfa. Nessuna sfocatura viene calcolata qui. */
     @Volatile var lastCircles: FloatArray? = null         // luci attive (cx, cy, r nella foto a fuoco), per mostrarle nella modalità LUCI
 
-    fun layers(tau: Double, strokes: List<FloatArray>?, pair: Int, lights: Boolean = false, ringSens: Double = RING_SENS): Array<Bitmap?>? {
+    fun layers(strokes: List<FloatArray>?, lights: Boolean = false, ringSens: Double = RING_SENS): Array<Bitmap?>? {
         val c = comp ?: return null
-        val s = sMap ?: return null
-        val m = makeAssign(s, tau, strokes)
-        val res = arrayOfNulls<Bitmap>(4)
+        val m = makeAssign(strokes)
+        val res = arrayOfNulls<Bitmap>(2)          // [foto a fuoco, mappa in grigi]
         try {
             scoped {
                 fun bmp(x: Mat): Bitmap {
                     val b = Bitmap.createBitmap(x.cols(), x.rows(), Bitmap.Config.ARGB_8888); Utils.matToBitmap(x, b); return b
                 }
-                fun maschera(src: Mat): Bitmap {
-                    val t = mat(); Imgproc.threshold(src, t, 0.5, 255.0, Imgproc.THRESH_BINARY)
-                    val u = mat(); t.convertTo(u, CvType.CV_8U)
-                    val q = mat(); Core.merge(listOf(u, u, u, u), q)
-                    return bmp(q)
-                }
                 val f = mat(); c.warpFocus(f)
                 val rgba = mat(); Imgproc.cvtColor(f, rgba, Imgproc.COLOR_BGR2RGBA)
                 res[0] = bmp(rgba)
-                // pair = bersaglio del pennello grigio: 0 maschera, 1 inversa, 2 libero
-                if (pair == 0) { val inv = mat(); m[0].convertTo(inv, CvType.CV_32F, -1.0, 1.0); res[1] = maschera(inv) }
-                if (pair == 1) res[1] = maschera(m[0])
-                res[2] = maschera(m[0])
-                val g8 = mat(); m[1].convertTo(g8, CvType.CV_8U, 255.0, 0.0)
-                val pieno = track(Mat(g8.rows(), g8.cols(), CvType.CV_8U, Scalar(255.0)))
-                val q = mat(); Core.merge(listOf(g8, g8, g8, pieno), q)
-                res[3] = bmp(q)
+                val g8 = mat(); m.convertTo(g8, CvType.CV_8U, 255.0, 0.0)
+                val q = mat(); Imgproc.cvtColor(g8, q, Imgproc.COLOR_GRAY2RGBA)
+                res[1] = bmp(q)
             }
-        } finally { m.forEach { it.release() } }
+        } finally { m.release() }
         if (lights) {
             c.ringSens = ringSens
             val l = c.lightList(strokes)
@@ -1471,10 +1144,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
     fun preview(tau: Double, lvB: DoubleArray, lvM: DoubleArray, strokes: List<FloatArray>? = null, rings: Boolean = false, ringSens: Double = RING_SENS): Bitmap? {
         val c = comp ?: return null
-        val s = sMap ?: return null
         c.ringSens = ringSens
         if (rings) { c.active = c.lightList(strokes); ringCount = c.numCircles() }
-        val raw = makeAssign(s, tau, strokes)
+        val raw = makeAssign(strokes)
         var lvs: Lv? = null
         var fr: Frame? = null
         val out = Mat(c.H, c.W, CvType.CV_8UC3)
@@ -1490,17 +1162,17 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             Utils.matToBitmap(rgba, bmp)
             return bmp
         } finally {
-            fr?.release(); raw.forEach { it.release() }; lvs?.release(); out.release(); rgba.release()
+            fr?.release(); raw.release(); lvs?.release(); out.release(); rgba.release()
         }
     }
 
     /** Elaborazione finale a piena risoluzione, a bande. Ritorna i byte del JPEG (EXIF della foto a fuoco copiato) o null. */
     fun renderFinal(tau: Double, lvB: DoubleArray, lvM: DoubleArray, strokes: List<FloatArray>? = null,
                     rings: Boolean = false, ringSens: Double = RING_SENS): ByteArray? {
-        val s = sMap ?: return null
+        if (auto == null) return null
         val p = pb ?: return null
         var f: Mat? = null; var g: Mat? = null; var c: Composer? = null
-        var raw: List<Mat>? = null; var lvs: Lv? = null; var fr: Frame? = null; var out: Mat? = null
+        var raw: Mat? = null; var lvs: Lv? = null; var fr: Frame? = null; var out: Mat? = null
         try {
             f = decode(focusJpeg, 1); g = decode(bgJpeg, 1)
             if (f.empty() || g.empty()) { failReason = "memoria insufficiente"; return null }
@@ -1509,7 +1181,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             c = Composer(f, g, wF, sbFrac)
             c.ringSens = ringSens
             if (rings) c.active = c.lightList(strokes)
-            val rw = makeAssign(s, tau, strokes); raw = rw
+            val rw = makeAssign(strokes); raw = rw
             val sl = sigmasLow(lvB)
             val lv = ammorbidisci(rw, lvM); lvs = lv
             fr = c.build(lv, sl, rings)
@@ -1530,7 +1202,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             failReason = t.message ?: t.javaClass.simpleName
             return null
         } finally {
-            fr?.release(); raw?.forEach { it.release() }; lvs?.release(); out?.release(); c?.release(); f?.release(); g?.release()
+            fr?.release(); raw?.release(); lvs?.release(); out?.release(); c?.release(); f?.release(); g?.release()
         }
     }
 
@@ -1538,11 +1210,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         comp?.release(); comp = null
         pf?.release(); pf = null
         pb?.release(); pb = null
-        sMap?.release(); sMap = null
+        auto?.release(); auto = null
         imgWork?.release(); imgWork = null
-        gcAlpha?.release(); gcAlpha = null
-        for (cch in listOf(lvView)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.fondo?.release(); cch.fondo = null; cch.applied.clear() }
-        disp?.release(); disp = null
+        for (cch in listOf(lvView)) { cch.mappa?.release(); cch.mappa = null; cch.applied.clear() }
     }
 
     /** Inserisce nel JPEG nuovo il segmento APP1/Exif di quello originale (orientamento, modello, data...). */
