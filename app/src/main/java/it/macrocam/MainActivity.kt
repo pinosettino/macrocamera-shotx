@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 78 · bokeh automatico (Depth Anything)"
+private const val BUILD_TAG = "build 79 · foto diritta, sfocatura graduale, doppio salvataggio"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -2396,6 +2396,7 @@ class MainActivity : Activity() {
             val cover = makeBmp(f, ori, 4)     // intanto si vede la foto a fuoco, non l'anteprima sfocata
             ui.post { if (gen == bkGen && bkStage >= 3 && cover != null) bkSetBmp(cover) }
             val job = BokehJob(f, g)
+            job.orientamento = ori
             val ok = job.prepare()
             val reason = job.failReason
             ui.post {
@@ -2755,6 +2756,7 @@ class MainActivity : Activity() {
         val f = bkFocusBytes; val g = bkBgBytes
         if (f == null || g == null) { toast("Progetto non salvabile"); return }
         bkWriteProject(f, g, bkFocusOri, bkStrokes.toList())
+        bkSave()                                  // con il progetto si salvano anche la foto a fuoco e quella sfocata
     }
 
     /** Scrive il progetto (le due foto, le impostazioni e i ritocchi) nell'app e, se possibile, anche in Download/MacroCamera. */
@@ -2787,8 +2789,38 @@ class MainActivity : Activity() {
         val ori = bkFocusOri
         endFlash(); restoreZoom()
         bkWriteProject(f, g, ori, emptyList())
+        bkSalvaFoto(f, g, ori)
         bkReset()
         busy = false
+    }
+
+    /** Dopo lo scatto, in sottofondo: salva in galleria la foto a fuoco e quella con lo sfondo sfocato. */
+    private fun bkSalvaFoto(f: ByteArray, g: ByteArray, ori: Int) {
+        val tau = bkTau; val lvB = bkLvB.clone(); val lvM = bkLvM.clone()
+        val rings = bkRings; val ringSens = 32.0 - 24.0 * bkRingTol
+        toast("Preparo le due foto…")
+        bkExec.execute {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val uriF = try { saveJpeg(f, "MACRO_$stamp.jpg") } catch (e: Exception) { null }
+            var out: ByteArray? = null
+            var reason: String? = null
+            try {
+                val job = BokehJob(f, g)
+                job.orientamento = ori
+                try {
+                    if (job.prepare()) out = job.renderFinal(tau, lvB, lvM, emptyList(), rings, ringSens)
+                    if (out == null) reason = "${job.failReason}"
+                } finally { job.release() }
+            } catch (t: Throwable) { reason = t.message ?: t.javaClass.simpleName }
+            val img = out
+            val uriB = if (img != null) try { saveJpeg(img, "MACRO_${stamp}_bokeh.jpg") } catch (e: Exception) { null } else null
+            val last = uriB ?: uriF
+            val th = makeThumb(img ?: f, ori)
+            runOnUiThread {
+                if (last != null) { lastUri = last; if (th != null) thumbV.setImageBitmap(th) }
+                toast(if (uriB != null && uriF != null) "Salvate: foto a fuoco e sfocata" else "Foto sfocata non salvata: ${reason ?: "errore di scrittura"}")
+            }
+        }
     }
 
     /** Copia pubblica del progetto in Download/MacroCamera: resiste alla disinstallazione, così dopo una nuova installazione si riapre senza rifare la foto. */

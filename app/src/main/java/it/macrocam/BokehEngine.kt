@@ -870,7 +870,18 @@ object ModelloProfondita {
         return s[((s.size - 1) * q).toInt()]
     }
 
-    fun mappa(img: Mat): Mat {
+    /** img è nell'orientamento del sensore: la rete deve vederla diritta, poi la mappa si rigira. */
+    fun mappa(img: Mat, ori: Int): Mat {
+        val giro = when (ori) { 90 -> Core.ROTATE_90_CLOCKWISE; 180 -> Core.ROTATE_180; 270 -> Core.ROTATE_90_COUNTERCLOCKWISE; else -> -1 }
+        if (giro < 0) return mappaDiritta(img)
+        val diritta = Mat(); Core.rotate(img, diritta, giro)
+        val m = mappaDiritta(diritta); diritta.release()
+        val indietro = when (ori) { 90 -> Core.ROTATE_90_COUNTERCLOCKWISE; 270 -> Core.ROTATE_90_CLOCKWISE; else -> Core.ROTATE_180 }
+        val out = Mat(); Core.rotate(m, out, indietro); m.release()
+        return out
+    }
+
+    private fun mappaDiritta(img: Mat): Mat {
         val d = disparita(img)
         val w = img.cols(); val h = img.rows(); val n = w * h
         val lo = quantile(d, 0.01); val scala = max(1e-6, (quantile(d, 0.99) - lo).toDouble()).toFloat()
@@ -892,7 +903,7 @@ object ModelloProfondita {
             val nitidi = d.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray()
             val f0 = quantile(if (nitidi.isEmpty()) d else nitidi, 0.5)
             val r = max(0.05, (f0 - quantile(d, 0.03)).toDouble()).toFloat()
-            val crudo = FloatArray(n) { ((f0 - d[it] - 0.2f * r) / (0.6f * r)).coerceIn(0f, 1f) }   // 0 nitido, 1 sfocato
+            val crudo = FloatArray(n) { ((f0 - d[it] - 0.08f * r) / (0.92f * r)).coerceIn(0f, 1f) }   // 0 nitido, 1 sfocato
             val cm = mat(); cm.create(h, w, CvType.CV_32F); cm.put(0, 0, crudo)
             val lev = mat(); blur(cm, lev, 2.0); Core.min(lev, cm, lev)
             // fili sottili chiari collegati al soggetto: la rete (518 px) non li vede, si recuperano dalla foto
@@ -931,6 +942,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var pf: Mat? = null
     private var pb: Mat? = null
     private var wPrev = DoubleArray(6)
+    var orientamento = 0                                  // rotazione (gradi) che rende diritta la foto
     private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
     private var sbFrac = 0.006
@@ -1093,7 +1105,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val lavoro = Size(Math.round(fw.cols() * k).toDouble(), Math.round(fw.rows() * k).toDouble())
             val img = Mat(); Imgproc.resize(fw, img, lavoro, 0.0, 0.0, Imgproc.INTER_AREA)
             imgWork = img
-            auto = try { ModelloProfondita.mappa(img) } catch (t: Throwable) {
+            auto = try { ModelloProfondita.mappa(img, orientamento) } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "profondità", t)
                 fillNote = "Profondità non disponibile: ${t.message ?: t.javaClass.simpleName}"
                 Mat(img.rows(), img.cols(), CvType.CV_32F, Scalar(1.0))        // tutto nitido: si può usare il pennello
