@@ -424,6 +424,7 @@ class SmartPatch(val x: Int, val y: Int, val w: Int, val h: Int, val alpha: Byte
 private class LvCache {
     var masks: List<Mat>? = null
     var tau = Double.NaN
+    var fondo: Mat? = null          // grigi dello sfondo stimati dalla profondità (null: non richiesta)
     val applied = ArrayList<FloatArray>()
 }
 
@@ -872,6 +873,9 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 // ---------------------------------------------------------------------------------------------
 // Interfaccia per l'Activity
 // ---------------------------------------------------------------------------------------------
+/** Percorso del file di MiDaS, preparato dall'Activity (copiato dagli assets). */
+object ModelloProfondita { @Volatile var path: String? = null }
+
 private fun ell(n: Int): Mat = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(n.toDouble(), n.toDouble()))
 
 /**
@@ -964,6 +968,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             cache.applied.indices.all { cache.applied[it] === st[it] }
         if (!valida) {
             cur?.forEach { it.release() }
+            cache.fondo?.release(); cache.fondo = null
             val aw = alphaGrab(s, tau, 1.0)
             val mask = Mat(); Imgproc.threshold(aw, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
             val depth = Mat(); aw.convertTo(depth, CvType.CV_32F); aw.release(); clip(depth, 0.0, 1.0)
@@ -972,7 +977,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
         val m = cur!!
         try {
-            for (i in cache.applied.size until st.size) { applicaTratto(m, st[i], STROKE_SOFT); cache.applied.add(st[i]) }
+            for (i in cache.applied.size until st.size) { applicaConProfondita(cache, m, st[i]); cache.applied.add(st[i]) }
         } catch (t: Throwable) {
             m.forEach { it.release() }; cache.masks = null; cache.applied.clear()      // cache incoerente: si rifà da capo
             throw t
@@ -1023,7 +1028,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val g01 = mat(); gr.convertTo(g01, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val fine = mat(); guided(g01, up, 4, 1e-3, fine)
             Imgproc.threshold(fine, mask, 0.5, 1.0, Imgproc.THRESH_BINARY)
-            mask.copyTo(depth)
         }
     }
 
@@ -1079,6 +1083,97 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val d = mat(); v.convertTo(d, CvType.CV_32F, -1.0, tone)
             Core.multiply(d, a, d); Core.add(v, d, v)
         }
+    }
+
+    private var disp: Mat? = null                         // mappa di MiDaS (valori alti = vicino), calcolata una volta sola
+
+    /**
+     * Stima la profondità (codice 800) e, dopo, la mantiene: ciò che un ritocco fa uscire dalla maschera prende la
+     * profondità stimata in quel punto, ciò che entra diventa bianco. Il resto dello sfondo non cambia.
+     */
+    private fun applicaConProfondita(cache: LvCache, m: List<Mat>, st: FloatArray) {
+        val code = st[0].toInt()
+        val mask = m[0]; val depth = m[1]
+        if (code == 800) {
+            val g = try { grigiDaProfondita(mask) } catch (t: Throwable) {
+                android.util.Log.e("Bokeh", "profondità", t); fillNote = "Depth: ${t.message ?: t.javaClass.simpleName}"; return
+            }
+            cache.fondo?.release(); cache.fondo = g
+            scoped {
+                val fuori = mat(); Core.compare(mask, Scalar(0.5), fuori, Core.CMP_LE)
+                depth.setTo(Scalar(1.0)); g.copyTo(depth, fuori)
+            }
+            return
+        }
+        val maschera = code == 1 || code == -1 || code == 21 || code == -21 || code in 700..702
+        if (!maschera) { applicaTratto(m, st, STROKE_SOFT); return }
+        scoped {
+            val prima = mat(); mask.copyTo(prima)
+            applicaTratto(m, st, STROKE_SOFT)
+            val era = mat(); Core.compare(prima, Scalar(0.5), era, Core.CMP_GT)
+            val ora = mat(); Core.compare(mask, Scalar(0.5), ora, Core.CMP_GT)
+            val no = mat(); Core.bitwise_not(ora, no)
+            val uscito = mat(); Core.bitwise_and(era, no, uscito)
+            val non = mat(); Core.bitwise_not(era, non)
+            val entrato = mat(); Core.bitwise_and(ora, non, entrato)
+            depth.setTo(Scalar(1.0), entrato)
+            val f = cache.fondo
+            if (f != null) f.copyTo(depth, uscito) else depth.setTo(Scalar(0.0), uscito)
+        }
+    }
+
+    /** MiDaS small con il modulo dnn di OpenCV. */
+    private fun calcolaDisparita(img: Mat): Mat {
+        val path = ModelloProfondita.path ?: throw IllegalStateException("modello mancante")
+        val out = Mat()
+        scoped {
+            val rgb = mat(); Imgproc.cvtColor(img, rgb, Imgproc.COLOR_BGR2RGB)
+            val small = mat(); Imgproc.resize(rgb, small, Size(256.0, 256.0), 0.0, 0.0, Imgproc.INTER_CUBIC)
+            val f = mat(); small.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0, 0.0)
+            Core.subtract(f, Scalar(0.485, 0.456, 0.406), f)
+            Core.divide(f, Scalar(0.229, 0.224, 0.225), f)
+            val net = org.opencv.dnn.Dnn.readNetFromONNX(path)
+            net.setInput(track(org.opencv.dnn.Dnn.blobFromImage(f)))
+            val y = track(net.forward())
+            val piana = track(y.reshape(1, intArrayOf(256, 256)))
+            Imgproc.resize(piana, out, img.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        }
+        return out
+    }
+
+    /** Sfondo in grigi: 0 = il più lontano, 0.75 = il più vicino (mai bianco, riservato al soggetto). */
+    private fun grigiDaProfondita(mask: Mat): Mat {
+        val img = imgWork ?: throw IllegalStateException("immagine mancante")
+        val d = disp ?: calcolaDisparita(img).also { disp = it }
+        val out = Mat()
+        scoped {
+            val dentro = mat(); Core.compare(mask, Scalar(0.5), dentro, Core.CMP_GT)
+            // attorno al soggetto la mappa "sbava": nella fascia esterna si usa la profondità dello sfondo vicino
+            val largo = mat(); Imgproc.dilate(dentro, largo, track(ell(21)))
+            val fuori = mat(); Core.bitwise_not(largo, fuori)
+            val peso = mat(); fuori.convertTo(peso, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            val num = mat(); Core.multiply(d, peso, num); blur(num, num, 25.0)
+            val den = mat(); blur(peso, den, 25.0); Core.add(den, Scalar(1e-4), den)
+            val pieno = mat(); Core.divide(num, den, pieno)
+            val soloMaschera = mat(); Core.bitwise_not(dentro, soloMaschera)
+            val fascia = mat(); Core.bitwise_and(largo, soloMaschera, fascia)
+            val c = mat(); d.copyTo(c); pieno.copyTo(c, fascia)
+            // scala sulle sole distanze dello sfondo (percentili 3 e 97)
+            val n = c.rows() * c.cols()
+            val v = FloatArray(n); c.get(0, 0, v)
+            val m = ByteArray(n); dentro.get(0, 0, m)
+            val bg = FloatArray(n - Core.countNonZero(dentro))
+            var j = 0
+            for (i in 0 until n) if (m[i].toInt() == 0 && j < bg.size) bg[j++] = v[i]
+            bg.sort()
+            if (bg.size < 100) throw IllegalStateException("la maschera copre tutta la foto")
+            val lo = bg[(bg.size * 3L / 100).toInt()]; val hi = bg[(bg.size * 97L / 100).toInt()]
+            val span = max(1e-3, (hi - lo).toDouble()).toFloat()
+            val g = FloatArray(n) { 0.75f * Math.pow(((v[it] - lo) / span).coerceIn(0f, 1f).toDouble(), 0.7).toFloat() }
+            out.create(c.rows(), c.cols(), CvType.CV_32F); out.put(0, 0, g)
+            blur(out, out, 2.0)
+        }
+        return out
     }
 
     /**
@@ -1446,7 +1541,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         sMap?.release(); sMap = null
         imgWork?.release(); imgWork = null
         gcAlpha?.release(); gcAlpha = null
-        for (cch in listOf(lvView)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.applied.clear() }
+        for (cch in listOf(lvView)) { cch.masks?.forEach { it.release() }; cch.masks = null; cch.fondo?.release(); cch.fondo = null; cch.applied.clear() }
+        disp?.release(); disp = null
     }
 
     /** Inserisce nel JPEG nuovo il segmento APP1/Exif di quello originale (orientamento, modello, data...). */

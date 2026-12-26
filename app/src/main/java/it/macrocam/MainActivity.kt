@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 76 · foto guida sopra le maschere"
+private const val BUILD_TAG = "build 77 · Depth: profondità dello sfondo"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -1195,7 +1195,8 @@ class MainActivity : Activity() {
         val colB = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (b in listOf(maniglia) + bkModeBtns + origBtn) colA.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         val prjBtn = edBtn("Project").apply { textSize = 8f; setPadding(0, 0, 0, 0); setOnClickListener { bkProjectMenu() } }
-        for (b in listOf(bkRingBtn, prjBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
+        val depthBtn = edBtn("Depth").apply { textSize = 9f; setPadding(0, 0, 0, 0); setOnClickListener { bkStimaProfondita() } }
+        for (b in listOf(bkRingBtn, prjBtn, depthBtn)) colB.addView(b, LinearLayout.LayoutParams(dp(46), dp(46)).apply { bottomMargin = dp(4) })
         bkPeekBtn.addView(colA); bkPeekBtn.addView(colB, LinearLayout.LayoutParams(WC, WC).apply { marginStart = dp(4) })
         bkSpin = android.widget.ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         stage.addView(bkSpin, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
@@ -2782,6 +2783,33 @@ class MainActivity : Activity() {
         bkRequestPreview()
                 bkApplyEditUi()
     }
+    /** Pulsante Depth, da premere a maschera finita: riempie di grigi lo sfondo. Con ← si torna indietro. */
+    private fun bkStimaProfondita() {
+        if (bkStage != 4) return
+        bkClosePreview()
+        toast("Stimo la profondità…")
+        val gen = bkGen
+        bkExec.execute {
+            val file = java.io.File(filesDir, "midas.onnx")
+            val errore = try {
+                if (!file.exists()) {
+                    val tmp = java.io.File(filesDir, "midas.tmp")
+                    assets.open("midas.onnx").use { i -> tmp.outputStream().use { i.copyTo(it) } }
+                    if (!tmp.renameTo(file)) throw java.io.IOException("copia non riuscita")
+                }
+                null
+            } catch (t: Throwable) { "Depth: manca midas.onnx in assets (${t.javaClass.simpleName})" }
+            ui.post {
+                if (gen != bkGen || bkStage != 4) return@post
+                if (errore != null) { toast(errore); return@post }
+                ModelloProfondita.path = file.absolutePath
+                bkStrokes.add(floatArrayOf(800f, 0f, 0f)); bkRedo.clear()
+                // si mostra la mappa, con il pennello limitato allo sfondo (inv)
+                bkEraserMode = 3; bkTarget = 1; bkLightMode = false; bkLevelsOpen = false
+                bkApplyEditUi(); bkRequestPreview()
+            }
+        }
+    }
     private fun bkToggleSize() { if (bkStage != 4) return; bkBrushSize = (bkBrushSize + 1) % 3; bkApplyEditUi() }
     /** Avanti/indietro: sposta un ritocco da una pila all'altra e mostra la coppia a cui appartiene. */
     private fun bkStep(from: ArrayList<FloatArray>, to: ArrayList<FloatArray>) {
@@ -3316,6 +3344,7 @@ class MainActivity : Activity() {
         val ringSens = 32.0 - 24.0 * bkRingTol
         val lightsMode = bkLightMode
         val pair = if (bkEraserMode == 3) bkTarget else 2
+        java.io.File(filesDir, "midas.onnx").let { if (it.exists()) ModelloProfondita.path = it.absolutePath }
         val ori = bkFocusOri
         bkExec.execute {
             var bmp: Bitmap? = null
