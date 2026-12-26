@@ -749,6 +749,36 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
     }
 
     /** La foto a fuoco allineata al fondo, alla stessa dimensione dell'anteprima (serve solo alla tinta rossa). */
+    /** Ridisegna sopra il risultato i soli pixel del filo, presi dalla foto a fuoco (percorsi normalizzati 0..1). */
+    fun disegnaFili(out: Mat, fili: List<FloatArray>) {
+        val scala = max(W, H) / 1000.0
+        val spessore = Math.round(3.2 * scala).toInt().coerceAtLeast(2)
+        val margine = spessore + (4 * scala).toInt() + 2
+        for (f in fili) {
+            if (f.size < 4) continue
+            val pts = Array(f.size / 2) { Point(f[2 * it].toDouble() * W, f[2 * it + 1].toDouble() * H) }
+            val x0 = (pts.minOf { it.x }.toInt() - margine).coerceIn(0, W - 1)
+            val y0 = (pts.minOf { it.y }.toInt() - margine).coerceIn(0, H - 1)
+            val bw = (pts.maxOf { it.x }.toInt() + margine).coerceAtMost(W) - x0
+            val bh = (pts.maxOf { it.y }.toInt() + margine).coerceAtMost(H) - y0
+            if (bw < 2 || bh < 2) continue
+            scoped {
+                val orig = mat(); warpBand(fuoco, wm, 1.0, x0, y0, bw, bh, orig, Imgproc.INTER_LANCZOS4)
+                val m = track(Mat.zeros(bh, bw, CvType.CV_8U))
+                val linea = track(MatOfPoint(*Array(pts.size) { Point(pts[it].x - x0, pts[it].y - y0) }))
+                Imgproc.polylines(m, listOf(linea), false, Scalar(255.0), spessore, Imgproc.LINE_AA)
+                val a = mat(); m.convertTo(a, CvType.CV_32F, 1.0 / 255.0, 0.0)
+                blur(a, a, 0.5 * scala)
+                val a3 = mat(); Core.merge(listOf(a, a, a), a3)
+                val roi = track(out.submat(Rect(x0, y0, bw, bh)))
+                val so = mat(); roi.convertTo(so, CvType.CV_32F)
+                val of = mat(); orig.convertTo(of, CvType.CV_32F)
+                Core.subtract(of, so, of); Core.multiply(of, a3, of); Core.add(so, of, so)
+                so.convertTo(roi, CvType.CV_8U)
+            }
+        }
+    }
+
     fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
 
     fun renderBand(fr: Frame, lv: Lv, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false) {
@@ -1154,6 +1184,78 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
+    private var rispostaFili: FloatArray? = null          // quanto ogni pixel somiglia a una linea sottile, chiara o scura
+    private val percorsiFili = java.util.IdentityHashMap<FloatArray, FloatArray>()
+
+    /** Per ogni passata del pennello Fili [900, raggio, punti...] il percorso del filo trovato dentro la passata. */
+    private fun percorsi(strokes: List<FloatArray>?): List<FloatArray> {
+        val img = imgWork ?: return emptyList()
+        return strokes.orEmpty().filter { it.size >= 6 && it[0].toInt() == 900 }
+            .map { st -> percorsiFili[st] ?: segui(img, st).also { percorsiFili[st] = it } }
+    }
+
+    private fun risposta(img: Mat): FloatArray = rispostaFili ?: FloatArray(img.rows() * img.cols()).also { r ->
+        scoped {
+            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
+            val k = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0)))
+            val chiare = mat(); Imgproc.morphologyEx(gr, chiare, Imgproc.MORPH_TOPHAT, k)
+            val scure = mat(); Imgproc.morphologyEx(gr, scure, Imgproc.MORPH_BLACKHAT, k)
+            Core.max(chiare, scure, chiare)
+            val f = mat(); chiare.convertTo(f, CvType.CV_32F)
+            val s = mat(); blur(f, s, 0.8)
+            clip(s, 0.0, 45.0)
+            s.get(0, 0, r)
+        }
+        rispostaFili = r
+    }
+
+    /** Sceglie, punto per punto lungo la passata, lo scostamento che segue la linea senza salti (programmazione dinamica). */
+    private fun segui(img: Mat, st: FloatArray): FloatArray {
+        val resp = risposta(img); val w = img.cols(); val h = img.rows()
+        val xs = ArrayList<Float>(); val ys = ArrayList<Float>()
+        var i = 2
+        while (i + 3 < st.size) {                                  // campiona la passata ogni pixel
+            val ax = st[i] * w; val ay = st[i + 1] * h; val bx = st[i + 2] * w; val by = st[i + 3] * h
+            val n = Math.hypot((bx - ax).toDouble(), (by - ay).toDouble()).toInt() + 1
+            for (j in 0 until n) { xs.add(ax + (bx - ax) * j / n); ys.add(ay + (by - ay) * j / n) }
+            i += 2
+        }
+        val n = xs.size
+        if (n < 2) return FloatArray(0)
+        val sx = FloatArray(n) { p -> var s = 0f; for (d in -4..4) s += xs[(p + d).coerceIn(0, n - 1)]; s / 9 }
+        val sy = FloatArray(n) { p -> var s = 0f; for (d in -4..4) s += ys[(p + d).coerceIn(0, n - 1)]; s / 9 }
+        val raggio = Math.round(st[1] * max(w, h)).coerceIn(5, 24)
+        val m = 2 * raggio + 1
+        fun valore(x: Float, y: Float): Float {
+            val cx = x.coerceIn(0f, w - 1.001f); val cy = y.coerceIn(0f, h - 1.001f)
+            val ix = cx.toInt(); val iy = cy.toInt(); val fx = cx - ix; val fy = cy - iy; val o = iy * w + ix
+            return (resp[o] * (1 - fx) + resp[o + 1] * fx) * (1 - fy) + (resp[o + w] * (1 - fx) + resp[o + w + 1] * fx) * fy
+        }
+        val px = Array(n) { FloatArray(m) }; val py = Array(n) { FloatArray(m) }
+        val indietro = Array(n) { IntArray(m) }
+        var acc = FloatArray(m)
+        for (p in 0 until n) {
+            var tx = sx[minOf(n - 1, p + 1)] - sx[maxOf(0, p - 1)]; var ty = sy[minOf(n - 1, p + 1)] - sy[maxOf(0, p - 1)]
+            val l = Math.hypot(tx.toDouble(), ty.toDouble()).toFloat() + 1e-6f; tx /= l; ty /= l
+            val nuovo = FloatArray(m)
+            for (o in 0 until m) {
+                px[p][o] = sx[p] - ty * (o - raggio); py[p][o] = sy[p] + tx * (o - raggio)
+                var meglio = 0f
+                if (p > 0) {
+                    meglio = acc[o]; indietro[p][o] = o
+                    for (q in intArrayOf(o - 1, o + 1)) if (q in 0 until m && acc[q] - 4f > meglio) { meglio = acc[q] - 4f; indietro[p][o] = q }
+                }
+                nuovo[o] = meglio + valore(px[p][o], py[p][o])
+            }
+            acc = nuovo
+        }
+        var o = 0
+        for (q in 1 until m) if (acc[q] > acc[o]) o = q
+        val out = FloatArray(2 * n)
+        for (p in n - 1 downTo 0) { out[2 * p] = px[p][o] / w; out[2 * p + 1] = py[p][o] / h; o = indietro[p][o] }
+        return out
+    }
+
     fun preview(tau: Double, lvB: DoubleArray, lvM: DoubleArray, strokes: List<FloatArray>? = null, rings: Boolean = false, ringSens: Double = RING_SENS): Bitmap? {
         val c = comp ?: return null
         c.ringSens = ringSens
@@ -1169,6 +1271,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             fr = c.build(lv, sl, rings)
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
+            c.disegnaFili(out, percorsi(strokes))
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, bmp)
@@ -1206,6 +1309,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
                 y += bh
             }
+            c.disegnaFili(out, percorsi(strokes))
             val enc = MatOfByte()
             Imgcodecs.imencode(".jpg", out, enc, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
             val bytes = enc.toArray(); enc.release()

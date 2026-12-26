@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 79 · foto diritta, sfocatura graduale, doppio salvataggio"
+private const val BUILD_TAG = "build 80 · pennello Fili"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -661,6 +661,7 @@ class MainActivity : Activity() {
     private var bkGreyF = 0.5f; private var bkPSizeF = 0.3f; private var bkSoftF = 0.5f      // pennello grigio (0..1)
     private fun bkPaintDp() = 3f + 60f * bkPSizeF
     private lateinit var bkPaintBtn: TextView
+    private lateinit var bkFiliBtn: TextView                  // pennello Fili = strumento 7
     private lateinit var bkLevelsBox: LinearLayout
     private lateinit var bkSliderLB: BokehSlider
     private lateinit var bkSliderLM: BokehSlider
@@ -1081,6 +1082,7 @@ class MainActivity : Activity() {
             textSize = 12f
             setOnClickListener { bkAim = !bkAim; bkAimMode = 0; bkApplyEditUi(); toast(if (bkAim) "Aim on: the thumb moves the brush from a distance; drag the hook to turn the axis" else "Aim off") }
         }
+        bkFiliBtn = edBtn("Fili").apply { setOnClickListener { bkLightMode = false; bkSetEraser(7) } }
         bkPaintBtn = edBtn("Paint").apply { setOnClickListener { bkPaintToggle() } }
         // finestra Paint: tono (nero..bianco), dimensione, morbidezza; B = sfocatura del nero, M = bordo tra i due livelli
         bkSliderLB = BokehSlider(this, "B").apply { f = 0.81f; onChange = { v -> bkLvB[6] = v.toDouble(); bkRefreshSoon() } }
@@ -1120,7 +1122,7 @@ class MainActivity : Activity() {
         slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(48), 1f))
         slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(48), 1f))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
-        for (riga in listOf<List<TextView>>(listOf(bkPaintBtn, bkLightBtn, bkAimBtn, undoBtn, redoBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn))) {
+        for (riga in listOf<List<TextView>>(listOf(bkPaintBtn, bkFiliBtn, bkLightBtn, bkAimBtn, undoBtn, redoBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2496,6 +2498,7 @@ class MainActivity : Activity() {
         if (::bkLevelsBox.isInitialized) {
             bkLevelsBox.visibility = if (on && bkLevelsOpen && !bkOrigView) View.VISIBLE else View.GONE      // con ORIG premuto sparisce, poi riappare
             look(bkPaintBtn, bkEraserMode == 3, 0xE6EF6C00.toInt())
+            look(bkFiliBtn, bkEraserMode == 7, 0xE62E7D32.toInt())
         }
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings && (bkEraserMode == 0 || bkLightMode)) View.VISIBLE else View.GONE
@@ -2588,7 +2591,7 @@ class MainActivity : Activity() {
     }
 
     /** Raggio del pennello sullo schermo, in dp (per lo Smart è la sua fascia d'azione). */
-    private fun bkBrushRadiusDp(): Float = if (bkEraserMode == 3) bkPaintDp() else when (bkBrushSize) { 0 -> 4f; 1 -> 10f; else -> 26f }
+    private fun bkBrushRadiusDp(): Float = if (bkEraserMode == 7) 14f else if (bkEraserMode == 3) bkPaintDp() else when (bkBrushSize) { 0 -> 4f; 1 -> 10f; else -> 26f }
 
     private fun bkAimDist(): Float = dpf(63)          // circa 1 cm sullo schermo
 
@@ -2993,6 +2996,7 @@ class MainActivity : Activity() {
             cur = ArrayList()
             if (bkLightMode) cur.add(if (bkEraserMode == 2) 411f else 410f)      // luci: + ne aggiunge una, − toglie quelle sotto il pennello
             else if (bkEraserMode == 3) { cur.add(502f); cur.add(bkFracFromDp(bkPaintDp())); cur.add(bkGreyF); cur.add(bkSoftF) }
+            else if (bkEraserMode == 7) { cur.add(900f); cur.add(bkFracFromDp(14f)) }   // fascia entro cui si cerca il filo
             else return
             bkCur = cur
         }
@@ -3005,16 +3009,16 @@ class MainActivity : Activity() {
     private fun bkStrokeEnd() {
         val c = bkCur ?: return
         val paint = c[0] == 502f
-        if (c.size >= (if (paint) 4 else 2) + 2) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
+        if (c.size >= (if (paint) 4 else 2) + (if (c[0] == 900f) 4 else 2)) { bkStrokes.add(c.toFloatArray()); bkRedo.clear() }
         bkCur = null
         bkLast = null
         bkPeekLook()
-        if (bkStale || paint || bkLightMode) { bkStale = false; bkRequestPreview() }
+        if (bkStale || paint || c[0] == 900f || bkLightMode) { bkStale = false; bkRequestPreview() }
     }
 
     /** Disegna il segmento direttamente a video: nessun calcolo del motore. */
     private fun bkLiveDraw(p: FloatArray) {
-        if (bkLightMode) {                            // luci: si vede la traccia
+        if (bkLightMode || bkEraserMode == 7) {       // luci e Fili: si vede la traccia
             val foto = bkLive?.get(0) ?: return
             val out = bkShown ?: return
             val x = p[0] * foto.width; val y = p[1] * foto.height
@@ -3063,7 +3067,7 @@ class MainActivity : Activity() {
         l[0]?.let { cv.drawBitmap(it, 0f, 0f, null) }
         if (bkOrigView) return
         val guidaSopra = Paint().apply { alpha = (bkPhotoF * 255).toInt() }
-        if (bkEraserMode == 3 && !bkLightMode) l[1]?.let { g ->        // pennello: mappa in bianco e nero con la foto guida sopra
+        if ((bkEraserMode == 3 || bkEraserMode == 7) && !bkLightMode) l[1]?.let { g ->        // pennello: mappa in bianco e nero con la foto guida sopra
             cv.drawBitmap(g, 0f, 0f, null)
             l[0]?.let { cv.drawBitmap(it, 0f, 0f, guidaSopra) }
         }
@@ -3122,7 +3126,7 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 bkMulti = true
-                if (bkEraserMode in 4..6 && bkCur != null) { bkCur = null; bkLast = null; bkRequestPreview() }     // due dita: il giro si annulla
+                if (bkEraserMode == 7 && bkCur != null) { bkCur = null; bkLast = null; bkRequestPreview() }     // due dita: il giro si annulla
                 bkStrokeEnd()                                        // se c'era un tratto in corso, lo chiude
                 val c = bkFocus(e); bkLastX = c[0]; bkLastY = c[1]
             }
@@ -3171,13 +3175,18 @@ class MainActivity : Activity() {
         val rings = bkRings
         val ringSens = 32.0 - 24.0 * bkRingTol
         val lightsMode = bkLightMode
+        val filo = bkEraserMode == 7 && !lightsMode
         val ori = bkFocusOri
         bkExec.execute {
             var bmp: Bitmap? = null
             var l: Array<Bitmap?>? = null
             try {
                 if (peek != 0) bmp = job.preview(tau, lvB, lvM, st, rings, ringSens)?.let { rotateBmp(it, ori) }
-                else l = job.layers(st, lightsMode, ringSens)
+                else {
+                    l = job.layers(st, lightsMode, ringSens)
+                    // con Fili si lavora sul risultato sfocato, con la foto guida (cursore O) sopra
+                    if (filo) job.preview(tau, lvB, lvM, st, rings, ringSens)?.let { p -> l?.set(1, p) }
+                }
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "errore anteprima", t)
                 ui.post { toast("Anteprima: ${t.javaClass.simpleName} ${t.message ?: ""}") }
