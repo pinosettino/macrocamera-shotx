@@ -44,3 +44,20 @@ dependencies {
     // OpenCV per Android (da Maven Central): serve all'elaborazione del bokeh
     implementation("org.opencv:opencv:4.9.0")
 }
+
+// Modello di profondità (MiDaS small, circa 67 MB): troppo grande per il caricamento da browser,
+// quindi lo scarica la compilazione stessa e lo mette negli assets come midas.onnx.
+val scaricaMidas by tasks.registering {
+    val destinazione = file("src/main/assets/midas.onnx")
+    val dimensione = 66764249L
+    outputs.file(destinazione)
+    doLast {
+        if (destinazione.length() != dimensione) {
+            destinazione.parentFile.mkdirs()
+            uri("https://github.com/isl-org/MiDaS/releases/download/v2_1/model-small.onnx").toURL()
+                .openStream().use { da -> destinazione.outputStream().use { a -> da.copyTo(a) } }
+            check(destinazione.length() == dimensione) { "Download di midas.onnx incompleto: ricompila" }
+        }
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(scaricaMidas) }
