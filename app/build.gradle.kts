@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "it.macrocam"
-        minSdk = 22
+        minSdk = 24        // richiesto da ONNX Runtime (Android 7.0)
         targetSdk = 34
         versionCode = 6
         versionName = "2.4"
