@@ -954,7 +954,15 @@ object ModelloProfondita {
             }
             val soglia = quantile(peso, 0.96)
             val nitidi = d.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray()
-            val f0 = quantile(if (nitidi.isEmpty()) d else nitidi, 0.5)
+            var f0 = quantile(if (nitidi.isEmpty()) d else nitidi, 0.5)
+            // Con poco primo piano i contorni della stanza "votano" più del soggetto e il fuoco finisce nel fondo.
+            // Solo in quel caso: contano i punti nitidi più vicini (75°), leggendo sui contorni il lato vicino
+            if (f0 < 0.4f && nitidi.isNotEmpty()) {
+                val dm = mat(); dm.create(h, w, CvType.CV_32F); dm.put(0, 0, d)
+                Imgproc.dilate(dm, dm, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
+                val largo = FloatArray(n); dm.get(0, 0, largo)
+                f0 = max(f0, quantile(largo.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray(), 0.75))
+            }
             val r = max(0.05, (f0 - quantile(d, 0.03)).toDouble()).toFloat()
             val crudo = FloatArray(n) { ((f0 - d[it] - 0.08f * r) / (0.92f * r)).coerceIn(0f, 1f) }   // 0 nitido, 1 sfocato
             val cm = mat(); cm.create(h, w, CvType.CV_32F); cm.put(0, 0, crudo)
