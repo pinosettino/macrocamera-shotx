@@ -1271,7 +1271,12 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 stamp(a, st, 4, st[1], STROKE_SOFT + st[3] * 0.6 * rad, 1.0)
                 mescola(liv, a, 0.0)
             }
-            val copre = mat(); liv.convertTo(copre, CvType.CV_32F, 4.0, 0.0); clip(copre, 0.0, 1.0)
+            // sagoma vera dell'oggetto (stretta): solo qui ciò che sta dietro va ricostruito. Fuori, il velo passa
+            // in trasparenza sopra i pixel veri, anche nitidi, senza sostituirli (che lascerebbe una riga netta)
+            val bordo = autoBordo ?: return@scoped
+            val copre = mat(); Imgproc.threshold(bordo, copre, 0.7, 1.0, Imgproc.THRESH_BINARY)
+            val vivo = mat(); Imgproc.threshold(liv, vivo, 0.02, 1.0, Imgproc.THRESH_BINARY)      // il pennello chiaro toglie
+            Core.multiply(copre, vivo, copre)
             if (Core.countNonZero(copre) == 0) return@scoped
             val f = mat(); img.convertTo(f, CvType.CV_32F)
             val f4 = mat(); liv.convertTo(f4, CvType.CV_32F, 4.0, 0.0)
@@ -1281,6 +1286,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             for (i in 1..4) {
                 val peso = mat()                                  // tenda centrata sul gradino i (il 4 tiene tutto il resto)
                 Core.absdiff(f4, Scalar(i.toDouble()), peso); peso.convertTo(peso, CvType.CV_32F, -1.0, 1.0); clip(peso, 0.0, 1.0)
+                Core.multiply(peso, copre, peso)
                 val p3 = mat(); Core.merge(listOf(peso, peso, peso), p3)
                 val col = mat(); Core.multiply(f, p3, col)
                 blur(col, col, smax * i / 4.0); blur(peso, peso, smax * i / 4.0)
@@ -1293,7 +1299,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             // ciò che l'oggetto copre (si intravede dal bordo trasparente) si ricostruisce da quello che sta attorno
             val piccolo = mat(); Imgproc.resize(out, piccolo, img.size(), 0.0, 0.0, Imgproc.INTER_AREA)
             piccolo.convertTo(piccolo, CvType.CV_32F)
-            val libero = mat(); copre.convertTo(libero, CvType.CV_32F, -1.0, 1.0)
+            val morbido = mat(); blur(copre, morbido, 2.5)
+            val libero = mat(); morbido.convertTo(libero, CvType.CV_32F, -1.0, 1.0)
             val libero3 = mat(); Core.merge(listOf(libero, libero, libero), libero3)
             val visto = mat(); Core.multiply(piccolo, libero3, visto)
             fun riempi(sigma: Double): Pair<Mat, Mat> {
@@ -1316,7 +1323,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                     fun su(x: Mat): Mat { val z = mat(); sampleBand(x, out.cols(), out.rows(), 0, y, out.cols(), bh, z); return z }
                     val roi = track(out.submat(Rect(0, y, out.cols(), bh)))
                     val o = mat(); roi.convertTo(o, CvType.CV_32F)
-                    val w1 = su(copre); val a = su(alfa)
+                    val w1 = su(morbido); val a = su(alfa)
                     val w3 = mat(); Core.merge(listOf(w1, w1, w1), w3)
                     val a3 = mat(); Core.merge(listOf(a, a, a), a3)
                     val t = mat(); Core.subtract(su(sotto), o, t); Core.multiply(t, w3, t); Core.add(o, t, o)
