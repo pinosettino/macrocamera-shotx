@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 80 · pennello Fili"
+private const val BUILD_TAG = "build 82 · davanti e cursori mobili"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -683,6 +683,8 @@ class MainActivity : Activity() {
     private var bkMoved = false                       // il dito si è mosso abbastanza da disegnare
     private var bkDownX = 0f; private var bkDownY = 0f; private var bkLastX = 0f; private var bkLastY = 0f
     private lateinit var bkScaleDet: ScaleGestureDetector
+    private var bkDavanti = 0f                        // sfocatura davanti al soggetto (cursore D)
+    private lateinit var bkSliderD: BokehSlider
     private var bkPhotoF = 0.45f                      // trasparenza della foto guida disegnata sopra le maschere
     private lateinit var bkSliderO: BokehSlider; private lateinit var bkSliderOP: BokehSlider   // cursore O: in basso e nella finestra Paint
     private var bkOpen = 0                            // anteprima aperta: 0 = no, 1 = scala fissa, 2 = spalmata
@@ -1048,7 +1050,26 @@ class MainActivity : Activity() {
         bkSliderR = BokehSlider(this, "R").apply { f = 0.3f; onChange = { v -> bkRingTol = v; bkRefreshSoon() }; visibility = View.GONE }
         fun guida() = BokehSlider(this, "O").apply { f = bkPhotoF; onChange = { v -> bkPhotoF = v; bkCompose(null); bkView.invalidate() } }
         bkSliderO = guida(); bkSliderOP = guida()
+        // maniglia: trascinandola il pannello dei cursori si sposta in su o in giù; la posizione si ricorda
+        val tiraCursori = TextView(this).apply {
+            text = "↕"; textSize = 18f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = GradientDrawable().apply { cornerRadius = dpf(12); setColor(0xCC2C2C2E.toInt()) }
+        }
+        val prefs = getSharedPreferences("bokeh_ui", MODE_PRIVATE)
+        var presa = 0f; var partenza = 0f
+        tiraCursori.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { presa = e.rawY; partenza = bkBox.translationY }
+                MotionEvent.ACTION_MOVE -> bkBox.translationY = (partenza + e.rawY - presa).coerceIn(minOf(0f, -bkBox.top.toFloat()), 0f)
+                MotionEvent.ACTION_UP -> prefs.edit().putFloat("cursoriY", bkBox.translationY).apply()
+            }
+            true
+        }
+        bkBox.translationY = prefs.getFloat("cursoriY", 0f)
+        bkBox.addView(tiraCursori, LinearLayout.LayoutParams(dp(72), dp(28)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        bkSliderD = BokehSlider(this, "D").apply { f = bkDavanti; onChange = { v -> bkDavanti = v; bkRefreshSoon() } }
         bkBox.addView(bkSliderO, LinearLayout.LayoutParams(MP, dp(52)))
+        bkBox.addView(bkSliderD, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderR, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
@@ -2766,7 +2787,7 @@ class MainActivity : Activity() {
     private fun bkWriteProject(f: ByteArray, g: ByteArray, ori: Int, strokes: List<FloatArray>) {
         val meta = org.json.JSONObject().apply {
             put("v", 7); put("ori", ori); put("tau", bkTau); put("lvB", org.json.JSONArray(bkLvB.toList())); put("lvM", org.json.JSONArray(bkLvM.toList())); put("mode", bkMode)
-            put("rings", bkRings); put("ringTol", bkRingTol.toDouble())
+            put("rings", bkRings); put("ringTol", bkRingTol.toDouble()); put("davanti", bkDavanti.toDouble())
             put("strokes", org.json.JSONArray().apply { strokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
         }
         toast("Saving project…")
@@ -2801,6 +2822,7 @@ class MainActivity : Activity() {
     private fun bkSalvaFoto(f: ByteArray, g: ByteArray, ori: Int) {
         val tau = bkTau; val lvB = bkLvB.clone(); val lvM = bkLvM.clone()
         val rings = bkRings; val ringSens = 32.0 - 24.0 * bkRingTol
+        val davanti = bkDavanti.toDouble()
         toast("Preparo le due foto…")
         bkExec.execute {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -2810,6 +2832,7 @@ class MainActivity : Activity() {
             try {
                 val job = BokehJob(f, g)
                 job.orientamento = ori
+                job.davanti = davanti
                 try {
                     if (job.prepare()) out = job.renderFinal(tau, lvB, lvM, emptyList(), rings, ringSens)
                     if (out == null) reason = "${job.failReason}"
@@ -2957,6 +2980,7 @@ class MainActivity : Activity() {
             bkLoadLevelParams(p)
             bkMode = p.optInt("mode", 0); bkRings = p.optBoolean("rings", false)
             bkRingTol = p.optDouble("ringTol", 0.3).toFloat(); bkSliderR.f = bkRingTol
+            bkDavanti = p.optDouble("davanti", 0.0).toFloat(); bkSliderD.f = bkDavanti; bkSliderD.invalidate()
             val arr = p.optJSONArray("strokes")
             val vecchio = p.optInt("v", 1) < 7                  // dalla versione 6 ci sono due livelli e la profondità dipinta: i vecchi ritocchi non sono compatibili
             var scartati = 0
@@ -3175,12 +3199,14 @@ class MainActivity : Activity() {
         val rings = bkRings
         val ringSens = 32.0 - 24.0 * bkRingTol
         val lightsMode = bkLightMode
+        val davanti = bkDavanti.toDouble()
         val filo = bkEraserMode == 7 && !lightsMode
         val ori = bkFocusOri
         bkExec.execute {
             var bmp: Bitmap? = null
             var l: Array<Bitmap?>? = null
             try {
+                job.davanti = davanti
                 if (peek != 0) bmp = job.preview(tau, lvB, lvM, st, rings, ringSens)?.let { rotateBmp(it, ori) }
                 else {
                     l = job.layers(st, lightsMode, ringSens)
@@ -3216,9 +3242,10 @@ class MainActivity : Activity() {
 
     // ---- salvataggio e uscita ----
     /** "Impronta" dello stato di lavoro: serve a sapere se ci sono modifiche non ancora salvate. */
-    private fun bkSig(): Int = listOf(bkStrokes.size, bkStrokes.sumOf { it.contentHashCode() }, bkTau, bkLvB.toList(), bkLvM.toList(), bkRings, bkRingTol).hashCode()
+    private fun bkSig(): Int = listOf(bkStrokes.size, bkStrokes.sumOf { it.contentHashCode() }, bkTau, bkLvB.toList(), bkLvM.toList(), bkRings, bkRingTol, bkDavanti).hashCode()
 
     private fun bkSave(exitAfter: Boolean = false) {
+        val bkDavantiSalva = bkDavanti.toDouble()
         if (bkStage != 4) return
         val job = bkJob ?: return
         val f = bkFocusBytes ?: return
@@ -3236,6 +3263,7 @@ class MainActivity : Activity() {
         bkMsg("Salvataggio…")
         bkRefreshIcons()
         bkExec.execute {
+            job.davanti = bkDavantiSalva
             val out = job.renderFinal(tau, lvB, lvM, st, rings, ringSens)
             val reason = job.failReason
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

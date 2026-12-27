@@ -916,7 +916,7 @@ object ModelloProfondita {
         val w = img.cols(); val h = img.rows(); val n = w * h
         val lo = quantile(d, 0.01); val scala = max(1e-6, (quantile(d, 0.99) - lo).toDouble()).toFloat()
         for (i in 0 until n) d[i] = ((d[i] - lo) / scala).coerceIn(0f, 1f)
-        val out = Mat(h, w, CvType.CV_32F)
+        val out = Mat()
         scoped {
             val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
             // piano di fuoco: distanza tipica dei punti più nitidi, con preferenza per il centro
@@ -957,8 +957,19 @@ object ModelloProfondita {
             val pf = mat(); presi.convertTo(pf, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val prot = mat(); blur(pf, prot, 0.8)
             prot.convertTo(prot, CvType.CV_32F, -1.3, 1.0); clip(prot, 0.0, 1.0)      // 1 - protezione
+            val senza = mat(); lev.convertTo(senza, CvType.CV_32F, -1.0, 1.0)         // serve al pennello Fili per ripulire
             Core.multiply(lev, prot, lev)
-            lev.convertTo(out, CvType.CV_32F, -1.0, 1.0)                             // bianco = nitido
+            val con = mat(); lev.convertTo(con, CvType.CV_32F, -1.0, 1.0)             // bianco = nitido
+            // davanti al fuoco: 0 = sul piano di fuoco, 1 = molto vicino. La fascia sfumata del bordo appartiene
+            // all'oggetto e prende la sua stessa sfocatura, così il bordo non diventa mai più netto dell'originale
+            val rf = max(0.05, (quantile(d, 0.98) - f0).toDouble()).toFloat()
+            val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
+            val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
+            val zona = mat(); Imgproc.threshold(fm, zona, 0.01, 1.0, Imgproc.THRESH_BINARY)
+            Imgproc.dilate(zona, zona, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(19.0, 19.0))))
+            val av = mat(); Imgproc.dilate(fm, av, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
+            blur(av, av, 6.0); Core.multiply(av, zona, av)
+            Core.merge(listOf(con, senza, av), out)
         }
         return out
     }
@@ -973,6 +984,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var pb: Mat? = null
     private var wPrev = DoubleArray(6)
     var orientamento = 0                                  // rotazione (gradi) che rende diritta la foto
+    private var autoSenza: Mat? = null                    // la stessa senza il recupero dei fili
+    var davanti = 0.0                                     // sfocatura di ciò che sta davanti (cursore D): 0 = spenta
+    private var autoDavanti: Mat? = null
     private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
     private var sbFrac = 0.006
@@ -1027,8 +1041,30 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
 
 
+    /**
+     * Passata del pennello Fili [900, raggio, punti...]: nella fascia si annulla il recupero automatico (che può aver
+     * lasciato nitidi pezzi di sfondo). Il filo viene poi ridisegnato da solo sopra il risultato.
+     */
+    private fun ripulisciFascia(depth: Mat, st: FloatArray) {
+        val senza = autoSenza ?: return
+        if (st.size < 6) return
+        scoped {
+            val w = depth.cols(); val h = depth.rows()
+            val raggio = Math.round(st[1] * max(w, h)).coerceIn(5, 24)
+            val linea = track(MatOfPoint(*Array((st.size - 2) / 2) { Point(st[2 + 2 * it].toDouble() * w, st[3 + 2 * it].toDouble() * h) }))
+            val m = track(Mat.zeros(h, w, CvType.CV_8U))
+            Imgproc.polylines(m, listOf(linea), false, Scalar(255.0), 2 * raggio + 3, Imgproc.LINE_AA)
+            val f = mat(); m.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            blur(f, f, 1.5)
+            val basso = mat(); Core.min(depth, senza, basso)               // ciò che è dipinto di nero resta
+            val d = mat(); Core.subtract(basso, depth, d)
+            Core.multiply(d, f, d); Core.add(depth, d, depth)
+        }
+    }
+
     /** Pennello [502, raggio, tono, morbidezza, punti...]. I codici 410/411 (luci) non toccano la mappa. */
     private fun applicaTratto(depth: Mat, st: FloatArray, sg: Double) {
+        if (st[0].toInt() == 900) { ripulisciFascia(depth, st); return }
         if (st[0].toInt() != 502 || st.size < 6) return
         scoped {
             val a = track(Mat.zeros(depth.rows(), depth.cols(), CvType.CV_32F))
@@ -1135,10 +1171,16 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val lavoro = Size(Math.round(fw.cols() * k).toDouble(), Math.round(fw.rows() * k).toDouble())
             val img = Mat(); Imgproc.resize(fw, img, lavoro, 0.0, 0.0, Imgproc.INTER_AREA)
             imgWork = img
-            auto = try { ModelloProfondita.mappa(img, orientamento) } catch (t: Throwable) {
+            try {
+                val due = ModelloProfondita.mappa(img, orientamento)
+                auto = Mat().also { Core.extractChannel(due, it, 0) }
+                autoSenza = Mat().also { Core.extractChannel(due, it, 1) }
+                autoDavanti = Mat().also { Core.extractChannel(due, it, 2) }
+                due.release()
+            } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "profondità", t)
                 fillNote = "Profondità non disponibile: ${t.message ?: t.javaClass.simpleName}"
-                Mat(img.rows(), img.cols(), CvType.CV_32F, Scalar(1.0))        // tutto nitido: si può usare il pennello
+                auto = Mat(img.rows(), img.cols(), CvType.CV_32F, Scalar(1.0))        // tutto nitido: si può usare il pennello
             }
             val nitido = Mat(); Imgproc.threshold(auto!!, nitido, 0.75, 1.0, Imgproc.THRESH_BINARY)
             sbFrac = estimateSb(fw, b, nitido)
@@ -1184,6 +1226,80 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     }
 
     /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
+    /**
+     * Sfocatura davanti al soggetto, stesa sul risultato: l'oggetto si sfoca insieme alla sua sagoma, che si allarga
+     * e diventa trasparente. Si calcola alla risoluzione di lavoro e si applica a bande sull'immagine finale.
+     */
+    private fun sfocaDavanti(out: Mat, strokes: List<FloatArray>?) {
+        val base = autoDavanti ?: return
+        val img = imgWork ?: return
+        if (davanti < 0.02) return
+        scoped {
+            val liv = mat(); base.copyTo(liv)
+            // il pennello chiaro (tono oltre il grigio medio) riporta l'originale anche davanti
+            for (st in strokes.orEmpty()) if (st[0].toInt() == 502 && st.size >= 6 && st[2] > 0.5f) {
+                val a = track(Mat.zeros(liv.rows(), liv.cols(), CvType.CV_32F))
+                val rad = st[1] * max(liv.cols(), liv.rows()).toDouble()
+                stamp(a, st, 4, st[1], STROKE_SOFT + st[3] * 0.6 * rad, 1.0)
+                mescola(liv, a, 0.0)
+            }
+            val copre = mat(); liv.convertTo(copre, CvType.CV_32F, 4.0, 0.0); clip(copre, 0.0, 1.0)
+            if (Core.countNonZero(copre) == 0) return@scoped
+            val f = mat(); img.convertTo(f, CvType.CV_32F)
+            val f4 = mat(); liv.convertTo(f4, CvType.CV_32F, 4.0, 0.0)
+            val somma = track(Mat.zeros(img.rows(), img.cols(), CvType.CV_32FC3))
+            val alfa = track(Mat.zeros(img.rows(), img.cols(), CvType.CV_32F))
+            val smax = 22.0 * davanti * max(img.cols(), img.rows()) / 1000.0
+            for (i in 1..4) {
+                val peso = mat()                                  // tenda centrata sul gradino i (il 4 tiene tutto il resto)
+                Core.absdiff(f4, Scalar(i.toDouble()), peso); peso.convertTo(peso, CvType.CV_32F, -1.0, 1.0); clip(peso, 0.0, 1.0)
+                val p3 = mat(); Core.merge(listOf(peso, peso, peso), p3)
+                val col = mat(); Core.multiply(f, p3, col)
+                blur(col, col, smax * i / 4.0); blur(peso, peso, smax * i / 4.0)
+                Core.add(somma, col, somma); Core.add(alfa, peso, alfa)
+            }
+            val den = mat(); Core.max(alfa, Scalar(1e-4), den)
+            val den3 = mat(); Core.merge(listOf(den, den, den), den3)
+            val colore = mat(); Core.divide(somma, den3, colore)
+            clip(alfa, 0.0, 1.0)
+            // ciò che l'oggetto copre (si intravede dal bordo trasparente) si ricostruisce da quello che sta attorno
+            val piccolo = mat(); Imgproc.resize(out, piccolo, img.size(), 0.0, 0.0, Imgproc.INTER_AREA)
+            piccolo.convertTo(piccolo, CvType.CV_32F)
+            val libero = mat(); copre.convertTo(libero, CvType.CV_32F, -1.0, 1.0)
+            val libero3 = mat(); Core.merge(listOf(libero, libero, libero), libero3)
+            val visto = mat(); Core.multiply(piccolo, libero3, visto)
+            fun riempi(sigma: Double): Pair<Mat, Mat> {
+                val n = mat(); blur(visto, n, sigma)
+                val d = mat(); blur(libero, d, sigma)
+                val d3 = mat(); Core.merge(listOf(d, d, d), d3); Core.add(d3, Scalar(1e-4, 1e-4, 1e-4), d3)
+                val q = mat(); Core.divide(n, d3, q)
+                return Pair(q, d)
+            }
+            val vicino = riempi(12.0); val lontano = riempi(60.0)
+            val sotto = mat(); lontano.first.copyTo(sotto)
+            val basta = mat(); Core.compare(vicino.second, Scalar(0.02), basta, Core.CMP_GT)
+            vicino.first.copyTo(sotto, basta)
+            // composizione a bande: risultato = davanti*alfa + (risultato senza l'oggetto netto)*(1-alfa)
+            val bandH = max(16, 1_500_000 / out.cols())
+            var y = 0
+            while (y < out.rows()) {
+                val bh = minOf(bandH, out.rows() - y)
+                scoped {
+                    fun su(x: Mat): Mat { val z = mat(); sampleBand(x, out.cols(), out.rows(), 0, y, out.cols(), bh, z); return z }
+                    val roi = track(out.submat(Rect(0, y, out.cols(), bh)))
+                    val o = mat(); roi.convertTo(o, CvType.CV_32F)
+                    val w1 = su(copre); val a = su(alfa)
+                    val w3 = mat(); Core.merge(listOf(w1, w1, w1), w3)
+                    val a3 = mat(); Core.merge(listOf(a, a, a), a3)
+                    val t = mat(); Core.subtract(su(sotto), o, t); Core.multiply(t, w3, t); Core.add(o, t, o)
+                    val u = mat(); Core.subtract(su(colore), o, u); Core.multiply(u, a3, u); Core.add(o, u, o)
+                    o.convertTo(roi, CvType.CV_8U)
+                }
+                y += bh
+            }
+        }
+    }
+
     private var rispostaFili: FloatArray? = null          // quanto ogni pixel somiglia a una linea sottile, chiara o scura
     private val percorsiFili = java.util.IdentityHashMap<FloatArray, FloatArray>()
 
@@ -1271,6 +1387,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             fr = c.build(lv, sl, rings)
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
+            sfocaDavanti(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
@@ -1309,6 +1426,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
                 y += bh
             }
+            sfocaDavanti(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             val enc = MatOfByte()
             Imgcodecs.imencode(".jpg", out, enc, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
@@ -1327,6 +1445,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         pf?.release(); pf = null
         pb?.release(); pb = null
         auto?.release(); auto = null
+        autoSenza?.release(); autoSenza = null
+        autoDavanti?.release(); autoDavanti = null
         imgWork?.release(); imgWork = null
         for (cch in listOf(lvView)) { cch.mappa?.release(); cch.mappa = null; cch.applied.clear() }
     }
