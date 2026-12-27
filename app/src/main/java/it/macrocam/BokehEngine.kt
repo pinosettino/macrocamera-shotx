@@ -779,6 +779,29 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         }
     }
 
+    /**
+     * Un oggetto davanti al fuoco ha per natura un bordo sfumato: sfocando solo lo sfondo lo si taglierebbe di netto.
+     * Qui si rimette la foto a fuoco sull'oggetto e sulla sua frangia (alfa 0..1 alla risoluzione di lavoro).
+     */
+    fun rimettiBordo(out: Mat, alfa: Mat) {
+        val bandH = max(16, 1_500_000 / W)
+        var y = 0
+        while (y < H) {
+            val bh = minOf(bandH, H - y)
+            scoped {
+                val a = mat(); sampleBand(alfa, W, H, 0, y, W, bh, a)
+                val orig = mat(); warpBand(fuoco, wm, 1.0, 0, y, W, bh, orig, Imgproc.INTER_LANCZOS4)
+                val a3 = mat(); Core.merge(listOf(a, a, a), a3)
+                val roi = track(out.submat(Rect(0, y, W, bh)))
+                val so = mat(); roi.convertTo(so, CvType.CV_32F)
+                val of = mat(); orig.convertTo(of, CvType.CV_32F)
+                Core.subtract(of, so, of); Core.multiply(of, a3, of); Core.add(so, of, so)
+                so.convertTo(roi, CvType.CV_8U)
+            }
+            y += bh
+        }
+    }
+
     fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
 
     fun renderBand(fr: Frame, lv: Lv, x0: Int, y0: Int, bandW: Int, bandH: Int, out: Mat, anelli: Boolean = false) {
@@ -969,7 +992,10 @@ object ModelloProfondita {
             Imgproc.dilate(zona, zona, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(19.0, 19.0))))
             val av = mat(); Imgproc.dilate(fm, av, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
             blur(av, av, 6.0); Core.multiply(av, zona, av)
-            Core.merge(listOf(con, senza, av), out)
+            val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
+            Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
+            blur(ogg, ogg, 5.0)
+            Core.merge(listOf(con, senza, av, ogg), out)
         }
         return out
     }
@@ -987,6 +1013,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var autoSenza: Mat? = null                    // la stessa senza il recupero dei fili
     var davanti = 0.0                                     // sfocatura di ciò che sta davanti (cursore D): 0 = spenta
     private var autoDavanti: Mat? = null
+    private var autoBordo: Mat? = null
     private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
     private var sbFrac = 0.006
@@ -1176,6 +1203,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 auto = Mat().also { Core.extractChannel(due, it, 0) }
                 autoSenza = Mat().also { Core.extractChannel(due, it, 1) }
                 autoDavanti = Mat().also { Core.extractChannel(due, it, 2) }
+                autoBordo = Mat().also { Core.extractChannel(due, it, 3) }
                 due.release()
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "profondità", t)
@@ -1300,6 +1328,21 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
+    /** Bordo naturale degli oggetti davanti (anche con D a zero). Il pennello scuro li lascia sfocare. */
+    private fun bordoNaturale(c: Composer, out: Mat, strokes: List<FloatArray>?) {
+        val base = autoBordo ?: return
+        scoped {
+            val a = mat(); base.copyTo(a)
+            for (st in strokes.orEmpty()) if (st[0].toInt() == 502 && st.size >= 6 && st[2] <= 0.5f) {
+                val p = track(Mat.zeros(a.rows(), a.cols(), CvType.CV_32F))
+                val rad = st[1] * max(a.cols(), a.rows()).toDouble()
+                stamp(p, st, 4, st[1], STROKE_SOFT + st[3] * 0.6 * rad, 1.0)
+                mescola(a, p, 0.0)
+            }
+            c.rimettiBordo(out, a)
+        }
+    }
+
     private var rispostaFili: FloatArray? = null          // quanto ogni pixel somiglia a una linea sottile, chiara o scura
     private val percorsiFili = java.util.IdentityHashMap<FloatArray, FloatArray>()
 
@@ -1387,6 +1430,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             fr = c.build(lv, sl, rings)
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
+            bordoNaturale(c, out, strokes)
             sfocaDavanti(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
@@ -1426,6 +1470,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
                 y += bh
             }
+            bordoNaturale(c, out, strokes)
             sfocaDavanti(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             val enc = MatOfByte()
@@ -1447,6 +1492,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         auto?.release(); auto = null
         autoSenza?.release(); autoSenza = null
         autoDavanti?.release(); autoDavanti = null
+        autoBordo?.release(); autoBordo = null
         imgWork?.release(); imgWork = null
         for (cch in listOf(lvView)) { cch.mappa?.release(); cch.mappa = null; cch.applied.clear() }
     }
