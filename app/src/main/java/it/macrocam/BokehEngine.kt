@@ -996,9 +996,40 @@ object ModelloProfondita {
             val rf = max(0.05, (quantile(d, 0.98) - f0).toDouble()).toFloat()
             val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
             val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
-            val zona = mat(); Imgproc.threshold(fm, zona, 0.01, 1.0, Imgproc.THRESH_BINARY)
+            // Per il cursore D: davanti è solo ciò che nella foto è anche MORBIDO. Un pezzo nitido è il soggetto
+            // (o è comunque a fuoco) e non va sfocato, anche se la mappa lo dà più vicino del piano di fuoco
+            val fmD = mat(); fm.copyTo(fmD)
+            val fine = mat(); blur(l, fine, 2.0)
+            val fv = FloatArray(n); fine.get(0, 0, fv)
+            val alPunto = fv.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray()
+            val rif = max(0.5f, quantile(if (alPunto.isEmpty()) fv else alPunto, 0.5))
+            val bin = mat(); Imgproc.threshold(fm, bin, 0.25, 255.0, Imgproc.THRESH_BINARY); bin.convertTo(bin, CvType.CV_8U)
+            val eti = mat(); val stats = mat(); val centri = mat()
+            val quante = Imgproc.connectedComponentsWithStats(bin, eti, stats, centri, 8, CvType.CV_32S)
+            val st = IntArray(quante * 5); stats.get(0, 0, st)
+            val lab = IntArray(n); eti.get(0, 0, lab)
+            val interno = mat(); Imgproc.erode(bin, interno, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(15.0, 15.0))))
+            val dentro = ByteArray(n); interno.get(0, 0, dentro)
+            val morbida = BooleanArray(quante)
+            for (c in 1 until quante) {
+                val area = st[c * 5 + Imgproc.CC_STAT_AREA]
+                if (area < 400) continue
+                var v = FloatArray(area); var k = 0
+                for (i in 0 until n) if (lab[i] == c && dentro[i].toInt() != 0) v[k++] = fv[i]
+                if (k < 100) { k = 0; for (i in 0 until n) if (lab[i] == c) v[k++] = fv[i] }
+                v = v.copyOf(k)
+                morbida[c] = quantile(v, 0.95) < 0.82f * rif
+            }
+            val tenute = mat(); tenute.create(h, w, CvType.CV_8U)
+            tenute.put(0, 0, ByteArray(n) { if (morbida[lab[it]]) -1 else 0 })
+            Imgproc.dilate(tenute, tenute, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
+            val vicine = ByteArray(n); tenute.get(0, 0, vicine)
+            val fd = FloatArray(n); fmD.get(0, 0, fd)
+            for (i in 0 until n) if (vicine[i].toInt() == 0 || (lab[i] != 0 && !morbida[lab[i]])) fd[i] = 0f
+            fmD.put(0, 0, fd)
+            val zona = mat(); Imgproc.threshold(fmD, zona, 0.01, 1.0, Imgproc.THRESH_BINARY)
             Imgproc.dilate(zona, zona, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(19.0, 19.0))))
-            val av = mat(); Imgproc.dilate(fm, av, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
+            val av = mat(); Imgproc.dilate(fmD, av, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
             blur(av, av, 6.0); Core.multiply(av, zona, av)
             val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
             Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
