@@ -394,10 +394,11 @@ private class Frame(val aS: Mat) {
     val behind = ArrayList<Mat>()      // la foto a bassa risoluzione ricostruita sotto i livelli davanti (B,G,R)
     val frontCol = ArrayList<Mat>()    // colore sfocato dei livelli davanti -1 e -2 (3 canali ciascuno)
     val tF = DoubleArray(3)            // quanto il colore del livello davanti è sfocato (0 = nitido, 1 = sfocato), indice 1..2
+    val strati = ArrayList<Mat>()      // sfocatura a strati: per ogni gradino, dal più lontano, [B, G, R, alfa]
     val mid = ArrayList<Mat>()         // livelli intermedi 1/4, 1/2, 3/4 (B,G,R per ciascuno), solo se c'è il pennello LIVELLO
     fun release() {
         aS.release(); ringS.release()
-        for (m in bS) m.release(); for (m in fondoBlur) m.release(); for (m in mid) m.release()
+        for (m in bS) m.release(); for (m in fondoBlur) m.release(); for (m in mid) m.release(); for (m in strati) m.release()
         for (m in behind) m.release(); for (m in frontCol) m.release()
         bS.clear(); fondoBlur.clear(); mid.clear(); behind.clear(); frontCol.clear()
     }
@@ -728,6 +729,29 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                     val out = Mat(); Core.divide(fs, den, out); fr.mid.add(out)
                 }
             }
+            // SFOCATURA A STRATI: ogni gradino si sfoca insieme alla propria sagoma, così anche il contorno si ammorbidisce
+            val liv = mat(); sampleBand(lv.scene, ws, hs, 0, 0, ws, hs, liv)
+            // chi colora lo sfondo: tutto tranne il soggetto nitido e il suo orlo (altrimenti gli fa un alone attorno)
+            val sfondo = mat(); liv.convertTo(sfondo, CvType.CV_32F, 2.0, -1.0); clip(sfondo, 0.0, 1.0)
+            val netto = mat(); Imgproc.threshold(liv, netto, 0.5, 1.0, Imgproc.THRESH_BINARY)
+            val lato = (Math.round(9.0 * max(ws, hs) / 1000.0).toInt() or 1).coerceAtLeast(3).toDouble()
+            Imgproc.erode(netto, netto, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
+            Core.multiply(sfondo, netto, sfondo)
+            var k = 3.5
+            while (k > 0.4) {                                    // dal più lontano al più vicino
+                val sg = max(0.8, sl[6] * Math.pow(k / 4.0, 1.5))
+                val cov = mat(); liv.convertTo(cov, CvType.CV_32F, -2.0, 2.0 * (k + 0.5)); clip(cov, 0.0, 1.0)
+                val peso = mat(); Core.multiply(cov, sfondo, peso); Core.add(peso, Scalar(0.001), peso)
+                val den = mat(); blur(peso, den, sg)
+                for (c in 0..2) {
+                    val fw = mat(); Core.multiply(src[c], peso, fw, 1.0, CvType.CV_32F)
+                    val fb = mat(); blur(fw, fb, sg)
+                    val colore = Mat(); Core.divide(fb, den, colore); fr.strati.add(colore)
+                }
+                val alfa = Mat(); blur(cov, alfa, sg); alfa.convertTo(alfa, CvType.CV_32F, 1.0 / 0.9, -0.05 / 0.9); clip(alfa, 0.0, 1.0)
+                fr.strati.add(alfa)
+                k -= 0.5
+            }
             if (lv.a1 != null && fdL != null) {
                 // il colore sfocato dei due livelli davanti: solo i loro pixel, col raggio del livello (nessun colore preso dagli altri)
                 for (k in 1..2) {
@@ -812,12 +836,8 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             // Livello continuo L dei livelli dietro (0 = nitido ... 3 = sfocatura massima). Il peso di ogni livello è una "tenda"
             // centrata sul suo numero (somma sempre 1): con confini condivisi la transizione attraversa i livelli intermedi.
             val lev = banda(lv.scene)
-            val w = Array(NB + 1) { n ->
-                val d = mat()
-                Core.absdiff(lev, Scalar(n.toDouble()), d)
-                d.convertTo(d, CvType.CV_32F, -1.0, 1.0)
-                clip(d, 0.0, 1.0); d
-            }
+            val sog = mat(); lev.convertTo(sog, CvType.CV_32F, -1.0 / 0.75, 1.0); clip(sog, 0.0, 1.0)     // 1 = soggetto nitido
+            val alfe = List(fr.strati.size / 4) { banda(fr.strati[it * 4 + 3]) }
             val bg1 = banda(lv.bg1)
             val fdB: Mat? = lv.fd?.let { banda(it) }
             val inv: Mat? = fdB?.let { val x = mat(); it.convertTo(x, CvType.CV_32F, -1.0, 1.0); x }
@@ -831,11 +851,12 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                     val t1 = mat(); Core.multiply(f32, inv, t1); val t2 = mat(); Core.multiply(b, fdB, t2)
                     val sm = mat(); Core.add(t1, t2, sm); s0 = sm
                 }
-                val acc = mat(); Core.multiply(s0, w[0], acc)
-                for (n in 1..NB) {
-                    val b = banda(fr.mid[(n - 1) * 3 + c])
-                    val t = mat(); Core.multiply(b, w[n], t); Core.add(acc, t, acc)
+                val acc = mat(); banda(fr.mid[(NB - 1) * 3 + c]).convertTo(acc, CvType.CV_32F)
+                for (s in alfe.indices) {
+                    val t = mat(); banda(fr.strati[s * 4 + c]).convertTo(t, CvType.CV_32F)
+                    Core.subtract(t, acc, t); Core.multiply(t, alfe[s], t); Core.add(acc, t, acc)
                 }
+                val t = mat(); Core.subtract(s0, acc, t); Core.multiply(t, sog, t); Core.add(acc, t, acc)
                 accs.add(acc)
             }
             if (anelli && circles.isNotEmpty()) aggiungiAnelli(accs, fr, bg1, x0, y0, bandW, bandH)
