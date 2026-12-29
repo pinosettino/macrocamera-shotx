@@ -945,17 +945,27 @@ object ModelloProfondita {
     }
 
     /** img è nell'orientamento del sensore: la rete deve vederla diritta, poi la mappa si rigira. */
-    fun mappa(img: Mat, ori: Int): Mat {
+    /** ancore = [u, v, diottrie, mezzo lato] per ogni riquadro, coordinate del sensore; il primo è il soggetto. */
+    fun mappa(img: Mat, ori: Int, ancore: FloatArray?): Mat {
+        val anc = ancore?.copyOf()
+        if (anc != null) for (k in 0 until anc.size / 4) {
+            val u = anc[4 * k]; val v = anc[4 * k + 1]
+            when (ori) {
+                90 -> { anc[4 * k] = 1f - v; anc[4 * k + 1] = u }
+                180 -> { anc[4 * k] = 1f - u; anc[4 * k + 1] = 1f - v }
+                270 -> { anc[4 * k] = v; anc[4 * k + 1] = 1f - u }
+            }
+        }
         val giro = when (ori) { 90 -> Core.ROTATE_90_CLOCKWISE; 180 -> Core.ROTATE_180; 270 -> Core.ROTATE_90_COUNTERCLOCKWISE; else -> -1 }
-        if (giro < 0) return mappaDiritta(img)
+        if (giro < 0) return mappaDiritta(img, anc)
         val diritta = Mat(); Core.rotate(img, diritta, giro)
-        val m = mappaDiritta(diritta); diritta.release()
+        val m = mappaDiritta(diritta, anc); diritta.release()
         val indietro = when (ori) { 90 -> Core.ROTATE_90_COUNTERCLOCKWISE; 270 -> Core.ROTATE_90_CLOCKWISE; else -> Core.ROTATE_180 }
         val out = Mat(); Core.rotate(m, out, indietro); m.release()
         return out
     }
 
-    private fun mappaDiritta(img: Mat): Mat {
+    private fun mappaDiritta(img: Mat, anc: FloatArray?): Mat {
         val d = disparita(img)
         val w = img.cols(); val h = img.rows(); val n = w * h
         val lo = quantile(d, 0.01); val scala = max(1e-6, (quantile(d, 0.99) - lo).toDouble()).toFloat()
@@ -984,7 +994,35 @@ object ModelloProfondita {
                 val largo = FloatArray(n); dm.get(0, 0, largo)
                 f0 = max(f0, quantile(largo.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray(), 0.75))
             }
-            val r = max(0.05, (f0 - quantile(d, 0.03)).toDouble()).toFloat()
+            // RIQUADRI: il fuoco è quello del primo riquadro (il soggetto), non più indovinato
+            val misure = ArrayList<Pair<Float, Float>>()              // (diottrie, valore della rete)
+            if (anc != null) {
+                val nit = FloatArray(n); sh.get(0, 0, nit)
+                for (k in 0 until anc.size / 4) {
+                    val cx = (anc[4 * k] * w).toInt(); val cy = (anc[4 * k + 1] * h).toInt()
+                    val mx = max(8, (anc[4 * k + 3] * w).toInt()); val my = max(8, (anc[4 * k + 3] * h).toInt())
+                    val idx = ArrayList<Int>()
+                    for (y in max(0, cy - my) until minOf(h, cy + my)) for (x in max(0, cx - mx) until minOf(w, cx + mx)) idx.add(y * w + x)
+                    if (idx.size < 50) continue
+                    val soglia2 = quantile(FloatArray(idx.size) { nit[idx[it]] }, 0.85)       // i punti nitidi del riquadro
+                    val scelti = idx.filter { nit[it] >= soglia2 }
+                    misure.add(Pair(anc[4 * k + 2], quantile(FloatArray(scelti.size) { d[scelti[it]] }, 0.5)))
+                }
+                if (misure.isNotEmpty()) f0 = misure[0].second
+            }
+            var r = max(0.05, (f0 - quantile(d, 0.03)).toDouble()).toFloat()
+            // con due o più distanze diverse si sa dove sta "un metro": da lì in poi la sfocatura è piena
+            if (misure.size >= 2 && misure[0].first >= 2f) {
+                val xm = misure.map { it.first }.average(); val ym = misure.map { it.second.toDouble() }.average()
+                val sxx = misure.sumOf { (it.first - xm) * (it.first - xm) }
+                val apertura = misure.maxOf { it.first } - misure.minOf { it.first }
+                if (apertura >= 1f && sxx > 0.0) {
+                    val a = misure.sumOf { (it.first - xm) * (it.second - ym) } / sxx
+                    val b = ym - a * xm
+                    val coerenti = misure.all { Math.abs(a * it.first + b - it.second) < 0.15 }
+                    if (a > 0.0 && coerenti) r = max(0.05f, minOf(r, f0 - (a + b).toFloat()))
+                }
+            }
             val crudo = FloatArray(n) { ((f0 - d[it] - 0.08f * r) / (0.92f * r)).coerceIn(0f, 1f) }   // 0 nitido, 1 sfocato
             val cm = mat(); cm.create(h, w, CvType.CV_32F); cm.put(0, 0, crudo)
             val lev = mat(); blur(cm, lev, 2.0); Core.min(lev, cm, lev)
@@ -1017,45 +1055,10 @@ object ModelloProfondita {
             val rf = max(0.05, (quantile(d, 0.98) - f0).toDouble()).toFloat()
             val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
             val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
-            // Per il cursore D: davanti è solo ciò che nella foto è anche MORBIDO. Un pezzo nitido è il soggetto
-            // (o è comunque a fuoco) e non va sfocato, anche se la mappa lo dà più vicino del piano di fuoco
-            val fmD = mat(); fm.copyTo(fmD)
-            val fine = mat(); blur(l, fine, 2.0)
-            val fv = FloatArray(n); fine.get(0, 0, fv)
-            val alPunto = fv.filterIndexed { i, _ -> peso[i] > soglia }.toFloatArray()
-            val rif = max(0.5f, quantile(if (alPunto.isEmpty()) fv else alPunto, 0.5))
-            val bin = mat(); Imgproc.threshold(fm, bin, 0.25, 255.0, Imgproc.THRESH_BINARY); bin.convertTo(bin, CvType.CV_8U)
-            val eti = mat(); val stats = mat(); val centri = mat()
-            val quante = Imgproc.connectedComponentsWithStats(bin, eti, stats, centri, 8, CvType.CV_32S)
-            val st = IntArray(quante * 5); stats.get(0, 0, st)
-            val lab = IntArray(n); eti.get(0, 0, lab)
-            val interno = mat(); Imgproc.erode(bin, interno, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(15.0, 15.0))))
-            val dentro = ByteArray(n); interno.get(0, 0, dentro)
-            val morbida = BooleanArray(quante)
-            for (c in 1 until quante) {
-                val area = st[c * 5 + Imgproc.CC_STAT_AREA]
-                if (area < 400) continue
-                var v = FloatArray(area); var k = 0
-                for (i in 0 until n) if (lab[i] == c && dentro[i].toInt() != 0) v[k++] = fv[i]
-                if (k < 100) { k = 0; for (i in 0 until n) if (lab[i] == c) v[k++] = fv[i] }
-                v = v.copyOf(k)
-                morbida[c] = quantile(v, 0.95) < 0.82f * rif
-            }
-            val tenute = mat(); tenute.create(h, w, CvType.CV_8U)
-            tenute.put(0, 0, ByteArray(n) { if (morbida[lab[it]]) -1 else 0 })
-            Imgproc.dilate(tenute, tenute, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
-            val vicine = ByteArray(n); tenute.get(0, 0, vicine)
-            val fd = FloatArray(n); fmD.get(0, 0, fd)
-            for (i in 0 until n) if (vicine[i].toInt() == 0 || (lab[i] != 0 && !morbida[lab[i]])) fd[i] = 0f
-            fmD.put(0, 0, fd)
-            val zona = mat(); Imgproc.threshold(fmD, zona, 0.01, 1.0, Imgproc.THRESH_BINARY)
-            Imgproc.dilate(zona, zona, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(19.0, 19.0))))
-            val av = mat(); Imgproc.dilate(fmD, av, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(31.0, 31.0))))
-            blur(av, av, 6.0); Core.multiply(av, zona, av)
             val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
             Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
             blur(ogg, ogg, 5.0)
-            Core.merge(listOf(con, senza, av, ogg), out)
+            Core.merge(listOf(con, senza, ogg), out)
         }
         return out
     }
@@ -1069,10 +1072,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     private var pf: Mat? = null
     private var pb: Mat? = null
     private var wPrev = DoubleArray(6)
+    var ancore: FloatArray? = null                        // riquadri con distanza presi allo scatto
     var orientamento = 0                                  // rotazione (gradi) che rende diritta la foto
     private var autoSenza: Mat? = null                    // la stessa senza il recupero dei fili
-    var davanti = 0.0                                     // sfocatura di ciò che sta davanti (cursore D): 0 = spenta
-    private var autoDavanti: Mat? = null
     private var autoBordo: Mat? = null
     private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
@@ -1259,11 +1261,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val img = Mat(); Imgproc.resize(fw, img, lavoro, 0.0, 0.0, Imgproc.INTER_AREA)
             imgWork = img
             try {
-                val due = ModelloProfondita.mappa(img, orientamento)
+                val due = ModelloProfondita.mappa(img, orientamento, ancore)
                 auto = Mat().also { Core.extractChannel(due, it, 0) }
                 autoSenza = Mat().also { Core.extractChannel(due, it, 1) }
-                autoDavanti = Mat().also { Core.extractChannel(due, it, 2) }
-                autoBordo = Mat().also { Core.extractChannel(due, it, 3) }
+                autoBordo = Mat().also { Core.extractChannel(due, it, 2) }
                 due.release()
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "profondità", t)
@@ -1313,87 +1314,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return res
     }
 
-    /** Anteprima a ~1000 px. Il Bitmap è nell'orientamento del sensore: l'Activity lo ruota come già fa per la miniatura. */
-    /**
-     * Sfocatura davanti al soggetto, stesa sul risultato: l'oggetto si sfoca insieme alla sua sagoma, che si allarga
-     * e diventa trasparente. Si calcola alla risoluzione di lavoro e si applica a bande sull'immagine finale.
-     */
-    private fun sfocaDavanti(out: Mat, strokes: List<FloatArray>?) {
-        val base = autoDavanti ?: return
-        val img = imgWork ?: return
-        if (davanti < 0.02) return
-        scoped {
-            val liv = mat(); base.copyTo(liv)
-            // il pennello chiaro (tono oltre il grigio medio) riporta l'originale anche davanti
-            for (st in strokes.orEmpty()) if (st[0].toInt() == 502 && st.size >= 6 && st[2] > 0.5f) {
-                val a = track(Mat.zeros(liv.rows(), liv.cols(), CvType.CV_32F))
-                val rad = st[1] * max(liv.cols(), liv.rows()).toDouble()
-                stamp(a, st, 4, st[1], STROKE_SOFT + st[3] * 0.6 * rad, 1.0)
-                mescola(liv, a, 0.0)
-            }
-            // sagoma vera dell'oggetto (stretta): solo qui ciò che sta dietro va ricostruito. Fuori, il velo passa
-            // in trasparenza sopra i pixel veri, anche nitidi, senza sostituirli (che lascerebbe una riga netta)
-            val bordo = autoBordo ?: return@scoped
-            val copre = mat(); Imgproc.threshold(bordo, copre, 0.7, 1.0, Imgproc.THRESH_BINARY)
-            val vivo = mat(); Imgproc.threshold(liv, vivo, 0.02, 1.0, Imgproc.THRESH_BINARY)      // il pennello chiaro toglie
-            Core.multiply(copre, vivo, copre)
-            if (Core.countNonZero(copre) == 0) return@scoped
-            val f = mat(); img.convertTo(f, CvType.CV_32F)
-            val f4 = mat(); liv.convertTo(f4, CvType.CV_32F, 4.0, 0.0)
-            val somma = track(Mat.zeros(img.rows(), img.cols(), CvType.CV_32FC3))
-            val alfa = track(Mat.zeros(img.rows(), img.cols(), CvType.CV_32F))
-            val smax = 22.0 * davanti * max(img.cols(), img.rows()) / 1000.0
-            for (i in 1..4) {
-                val peso = mat()                                  // tenda centrata sul gradino i (il 4 tiene tutto il resto)
-                Core.absdiff(f4, Scalar(i.toDouble()), peso); peso.convertTo(peso, CvType.CV_32F, -1.0, 1.0); clip(peso, 0.0, 1.0)
-                Core.multiply(peso, copre, peso)
-                val p3 = mat(); Core.merge(listOf(peso, peso, peso), p3)
-                val col = mat(); Core.multiply(f, p3, col)
-                blur(col, col, smax * i / 4.0); blur(peso, peso, smax * i / 4.0)
-                Core.add(somma, col, somma); Core.add(alfa, peso, alfa)
-            }
-            val den = mat(); Core.max(alfa, Scalar(1e-4), den)
-            val den3 = mat(); Core.merge(listOf(den, den, den), den3)
-            val colore = mat(); Core.divide(somma, den3, colore)
-            clip(alfa, 0.0, 1.0)
-            // ciò che l'oggetto copre (si intravede dal bordo trasparente) si ricostruisce da quello che sta attorno
-            val piccolo = mat(); Imgproc.resize(out, piccolo, img.size(), 0.0, 0.0, Imgproc.INTER_AREA)
-            piccolo.convertTo(piccolo, CvType.CV_32F)
-            val morbido = mat(); blur(copre, morbido, 2.5)
-            val libero = mat(); morbido.convertTo(libero, CvType.CV_32F, -1.0, 1.0)
-            val libero3 = mat(); Core.merge(listOf(libero, libero, libero), libero3)
-            val visto = mat(); Core.multiply(piccolo, libero3, visto)
-            fun riempi(sigma: Double): Pair<Mat, Mat> {
-                val n = mat(); blur(visto, n, sigma)
-                val d = mat(); blur(libero, d, sigma)
-                val d3 = mat(); Core.merge(listOf(d, d, d), d3); Core.add(d3, Scalar(1e-4, 1e-4, 1e-4), d3)
-                val q = mat(); Core.divide(n, d3, q)
-                return Pair(q, d)
-            }
-            val vicino = riempi(12.0); val lontano = riempi(60.0)
-            val sotto = mat(); lontano.first.copyTo(sotto)
-            val basta = mat(); Core.compare(vicino.second, Scalar(0.02), basta, Core.CMP_GT)
-            vicino.first.copyTo(sotto, basta)
-            // composizione a bande: risultato = davanti*alfa + (risultato senza l'oggetto netto)*(1-alfa)
-            val bandH = max(16, 1_500_000 / out.cols())
-            var y = 0
-            while (y < out.rows()) {
-                val bh = minOf(bandH, out.rows() - y)
-                scoped {
-                    fun su(x: Mat): Mat { val z = mat(); sampleBand(x, out.cols(), out.rows(), 0, y, out.cols(), bh, z); return z }
-                    val roi = track(out.submat(Rect(0, y, out.cols(), bh)))
-                    val o = mat(); roi.convertTo(o, CvType.CV_32F)
-                    val w1 = su(morbido); val a = su(alfa)
-                    val w3 = mat(); Core.merge(listOf(w1, w1, w1), w3)
-                    val a3 = mat(); Core.merge(listOf(a, a, a), a3)
-                    val t = mat(); Core.subtract(su(sotto), o, t); Core.multiply(t, w3, t); Core.add(o, t, o)
-                    val u = mat(); Core.subtract(su(colore), o, u); Core.multiply(u, a3, u); Core.add(o, u, o)
-                    o.convertTo(roi, CvType.CV_8U)
-                }
-                y += bh
-            }
-        }
-    }
 
     /** Bordo naturale degli oggetti davanti (anche con D a zero). Il pennello scuro li lascia sfocare. */
     private fun bordoNaturale(c: Composer, out: Mat, strokes: List<FloatArray>?) {
@@ -1498,7 +1418,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
             bordoNaturale(c, out, strokes)
-            sfocaDavanti(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
@@ -1538,7 +1457,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 y += bh
             }
             bordoNaturale(c, out, strokes)
-            sfocaDavanti(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             val enc = MatOfByte()
             Imgcodecs.imencode(".jpg", out, enc, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
@@ -1558,7 +1476,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         pb?.release(); pb = null
         auto?.release(); auto = null
         autoSenza?.release(); autoSenza = null
-        autoDavanti?.release(); autoDavanti = null
         autoBordo?.release(); autoBordo = null
         imgWork?.release(); imgWork = null
         for (cch in listOf(lvView)) { cch.mappa?.release(); cch.mappa = null; cch.applied.clear() }
