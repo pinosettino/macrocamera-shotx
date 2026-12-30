@@ -645,6 +645,7 @@ class MainActivity : Activity() {
     @Volatile private var bkStage = 0                 // 6 = raccolta dei riquadri dopo i due scatti
     private val bkAncore = ArrayList<Float>()         // [u, v, diottrie, mezzo lato] per riquadro; il primo è il soggetto
     private var bkInviaBtn: TextView? = null
+    private lateinit var bkBottomRow: LinearLayout     // riga in basso: messaggio di stato e pulsante Invia
     @Volatile private var bkGen = 0              // cambia a ogni uscita: scarta i risultati arrivati in ritardo
     @Volatile private var bkForceD = 0f          // se > 0, la lente va a questa distanza (diottrie) invece che sul cursore
     @Volatile private var bkHaveRes = false
@@ -666,6 +667,7 @@ class MainActivity : Activity() {
     private lateinit var bkFiliBtn: TextView                  // pennello Fili = strumento 7
     private lateinit var bkLevelsBox: LinearLayout
     private lateinit var bkSliderLB: BokehSlider
+    private lateinit var bkSliderB: BokehSlider        // sfocatura dello sfondo, sempre a portata nel ritocco
     private lateinit var bkSliderLM: BokehSlider
     private var bkLevelsOpen = false                  // finestra Paint aperta
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge una luce), 3 = livello di sfocatura
@@ -1041,11 +1043,14 @@ class MainActivity : Activity() {
             override fun onScale(d: ScaleGestureDetector): Boolean { if (bkStage == 4) bkZoomBy(d.scaleFactor, d.focusX, d.focusY); return true }
         }).apply { isQuickScaleEnabled = false }
         bkMsgV = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 15f; visibility = View.GONE
-            setPadding(dp(18), dp(10), dp(18), dp(10))
-            background = GradientDrawable().apply { cornerRadius = dpf(18); setColor(0xE61C1C1E.toInt()) }
+            setTextColor(Color.WHITE); textSize = 12f; visibility = View.GONE
+            gravity = Gravity.CENTER; maxLines = 1
+            setPadding(dp(12), 0, dp(12), 0)
+            background = GradientDrawable().apply { cornerRadius = dpf(17); setColor(0xE61C1C1E.toInt()) }
         }
-        stage.addView(bkMsgV, FrameLayout.LayoutParams(WC, WC, Gravity.CENTER))
+        bkBottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bkBottomRow.addView(bkMsgV, LinearLayout.LayoutParams(WC, dp(34)).apply { marginStart = dp(4); marginEnd = dp(4) })
+        stage.addView(bkBottomRow, FrameLayout.LayoutParams(WC, WC, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(10) })
         bkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         bkSliderR = BokehSlider(this, "R").apply { f = 0.3f; onChange = { v -> bkRingTol = v; bkRefreshSoon() }; visibility = View.GONE }
         fun guida() = BokehSlider(this, "O").apply { f = bkPhotoF; onChange = { v -> bkPhotoF = v; bkCompose(null); bkView.invalidate() } }
@@ -1069,6 +1074,17 @@ class MainActivity : Activity() {
         bkBox.addView(tiraCursori, LinearLayout.LayoutParams(dp(72), dp(28)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         bkBox.addView(bkSliderO, LinearLayout.LayoutParams(MP, dp(52)))
         bkBox.addView(bkSliderR, LinearLayout.LayoutParams(MP, dp(52)))
+        // B: muovendolo si apre l'anteprima (se era chiusa), così l'effetto si vede subito
+        bkSliderB = BokehSlider(this, "B").apply {
+            f = bkLvB[6].toFloat()
+            onChange = { v ->
+                bkLvB[6] = v.toDouble()
+                bkSliderLB.f = v
+                if (bkOpen == 0 && !bkLightMode) { bkOpen = 1; bkMode = 1; bkPeekLook() }
+                bkRefreshSoon()
+            }
+        }
+        bkBox.addView(bkSliderB, LinearLayout.LayoutParams(MP, dp(52)))
         stage.addView(bkBox, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply {
             leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(14)
         })
@@ -1104,7 +1120,7 @@ class MainActivity : Activity() {
         bkFiliBtn = edBtn("Fili").apply { setOnClickListener { bkLightMode = false; bkSetEraser(7) } }
         bkPaintBtn = edBtn("Paint").apply { setOnClickListener { bkPaintToggle() } }
         // finestra Paint: tono (nero..bianco), dimensione, morbidezza; B = sfocatura del nero, M = bordo tra i due livelli
-        bkSliderLB = BokehSlider(this, "B").apply { f = 0.81f; onChange = { v -> bkLvB[6] = v.toDouble(); bkRefreshSoon() } }
+        bkSliderLB = BokehSlider(this, "B").apply { f = 0.81f; onChange = { v -> bkLvB[6] = v.toDouble(); bkSliderB.f = v; bkRefreshSoon() } }
         bkSliderLM = BokehSlider(this, "M").apply { f = 0f; onChange = { v -> bkLvM[2] = v.toDouble(); bkRefreshSoon() } }
         val grip = TextView(this).apply {
             text = "::   drag to move   ::"; setTextColor(0xFFAAAAAA.toInt()); textSize = 11f; gravity = Gravity.CENTER
@@ -2284,14 +2300,14 @@ class MainActivity : Activity() {
         busy = false
         update()                                             // la lente torna al cursore del fuoco
         val b = bkInviaBtn ?: TextView(this).apply {
-            textSize = 18f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            setPadding(dp(28), 0, dp(28), 0)
-            background = GradientDrawable().apply { cornerRadius = dpf(26); setColor(0xF02E7D32.toInt()) }
+            textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setPadding(dp(16), 0, dp(16), 0)
+            background = GradientDrawable().apply { cornerRadius = dpf(17); setColor(0xF02E7D32.toInt()) }
             setOnClickListener { bkInvia() }
-            stage.addView(this, FrameLayout.LayoutParams(WC, dp(52), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(40) })
+            bkBottomRow.addView(this, LinearLayout.LayoutParams(WC, dp(34)).apply { marginStart = dp(4); marginEnd = dp(4) })
             bkInviaBtn = this
         }
-        b.text = "Invia (1)"; b.visibility = View.VISIBLE; b.bringToFront()
+        b.text = "Invia (1)"; b.visibility = View.VISIBLE; bkBottomRow.bringToFront()
         bkRefreshIcons()
         toast("Metti il riquadro su altri oggetti, metti a fuoco e premi lo scatto. Poi Invia.")
     }
@@ -2370,7 +2386,7 @@ class MainActivity : Activity() {
     }
 
     private fun bkMsg(t: String) {
-        runOnUiThread { bkMsgV.text = t; bkMsgV.visibility = View.VISIBLE }
+        runOnUiThread { promptV.visibility = View.GONE; bkMsgV.text = t; bkMsgV.visibility = View.VISIBLE }
     }
 
     // ---- scatti ----
@@ -2601,6 +2617,7 @@ class MainActivity : Activity() {
     /** Allinea i cursori B e M della finestra Paint. */
     private fun bkLevelUi() {
         bkSliderLB.f = bkLvB[6].toFloat(); bkSliderLB.invalidate()
+        bkSliderB.f = bkLvB[6].toFloat()
         bkSliderLM.f = bkLvM[2].toFloat(); bkSliderLM.invalidate()
     }
 
