@@ -897,7 +897,8 @@ object ModelloProfondita {
     @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
     @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
-    private const val LATO = 518
+    @Volatile var lato = 518        // lato dell'ingresso della rete, multiplo di 14; si imposta dall'app
+    @Volatile var msRete = 0L       // durata dell'ultimo calcolo della rete, in millisecondi
 
     private fun file(): java.io.File {
         val c = contesto ?: throw IllegalStateException("contesto mancante")
@@ -914,13 +915,14 @@ object ModelloProfondita {
 
     /** img BGR 8 bit; ritorna la disparità (alta = vicino) alla stessa dimensione. */
     private fun disparita(img: Mat): FloatArray {
+        val L = lato                    // letto una volta sola: non cambia a metà calcolo
         val rgb = Mat(); val small = Mat()
         Imgproc.cvtColor(img, rgb, Imgproc.COLOR_BGR2RGB)
-        Imgproc.resize(rgb, small, Size(LATO.toDouble(), LATO.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        val px = ByteArray(LATO * LATO * 3); small.get(0, 0, px)
+        Imgproc.resize(rgb, small, Size(L.toDouble(), L.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        val px = ByteArray(L * L * 3); small.get(0, 0, px)
         rgb.release(); small.release()
         val media = floatArrayOf(0.485f, 0.456f, 0.406f); val dev = floatArrayOf(0.229f, 0.224f, 0.225f)
-        val n = LATO * LATO
+        val n = L * L
         val buf = java.nio.ByteBuffer.allocateDirect(n * 3 * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
         for (c in 0..2) for (i in 0 until n) buf.put(((px[i * 3 + c].toInt() and 255) / 255f - media[c]) / dev[c])
         buf.rewind()
@@ -929,12 +931,14 @@ object ModelloProfondita {
         ai.onnxruntime.OrtSession.SessionOptions().use { opt ->
             opt.setIntraOpNumThreads(4)
             env.createSession(file().absolutePath, opt).use { s ->
-                ai.onnxruntime.OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, LATO.toLong(), LATO.toLong())).use { t ->
+                ai.onnxruntime.OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, L.toLong(), L.toLong())).use { t ->
+                    val t0 = System.currentTimeMillis()
                     s.run(mapOf(s.inputNames.first() to t)).use { r -> (r.get(0) as ai.onnxruntime.OnnxTensor).floatBuffer.get(y) }
+                    msRete = System.currentTimeMillis() - t0
                 }
             }
         }
-        val m = Mat(LATO, LATO, CvType.CV_32F); m.put(0, 0, y)
+        val m = Mat(L, L, CvType.CV_32F); m.put(0, 0, y)
         val big = Mat(); Imgproc.resize(m, big, img.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
         val out = FloatArray(img.rows() * img.cols()); big.get(0, 0, out)
         m.release(); big.release()

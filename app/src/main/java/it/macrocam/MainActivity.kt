@@ -2490,6 +2490,7 @@ class MainActivity : Activity() {
             ui.post { if (gen == bkGen && bkStage >= 3 && cover != null) bkSetBmp(cover) }
             ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
             ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
+            ModelloProfondita.lato = prefs.getInt("latoRete", 518)
             val job = BokehJob(f, g)
             job.orientamento = ori
             job.ancore = bkAncore.toFloatArray()
@@ -2511,7 +2512,7 @@ class MainActivity : Activity() {
                 bkApplyPending()
                 bkMsgV.visibility = View.GONE
                 bkApplyEditUi()
-                toast(job.diag)
+                toast("${job.diag} · rete ${ModelloProfondita.lato} px: ${String.format(Locale.US, "%.1f", ModelloProfondita.msRete / 1000.0)} s")
                 bkRefreshIcons()
                 bkRequestPreview()
             }
@@ -2913,6 +2914,7 @@ class MainActivity : Activity() {
             try {
                 ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
                 ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
+                ModelloProfondita.lato = prefs.getInt("latoRete", 518)
                 val job = BokehJob(f, g)
                 job.orientamento = ori
                 job.ancore = ancore
@@ -3686,6 +3688,14 @@ class MainActivity : Activity() {
         box.addView(row(
             btn("Normale\n(solo chiari, brevi)", !estesi) { setFili(false) },
             btn("Esteso\n(anche scuri, lunghi)", estesi) { setFili(true) }
+        ))
+
+        box.addView(label("BOKEH: RISOLUZIONE DELLA RETE DI PROFONDITÀ"))
+        val latoRete = prefs.getInt("latoRete", 518)
+        fun setLato(v: Int) { prefs.edit().putInt("latoRete", v).apply(); fillSettings(box) }
+        box.addView(row(
+            btn("518\n(più veloce)", latoRete == 518) { setLato(518) },
+            btn("770\n(più dettaglio)", latoRete == 770) { setLato(770) }
         ))
 
         box.addView(label("ANTEPRIMA"))
