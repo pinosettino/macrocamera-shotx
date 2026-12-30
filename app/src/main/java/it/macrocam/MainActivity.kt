@@ -2489,6 +2489,7 @@ class MainActivity : Activity() {
             val cover = makeBmp(f, ori, 4)     // intanto si vede la foto a fuoco, non l'anteprima sfocata
             ui.post { if (gen == bkGen && bkStage >= 3 && cover != null) bkSetBmp(cover) }
             ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
+            ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
             val job = BokehJob(f, g)
             job.orientamento = ori
             job.ancore = bkAncore.toFloatArray()
@@ -2911,6 +2912,7 @@ class MainActivity : Activity() {
             var reason: String? = null
             try {
                 ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
+                ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
                 val job = BokehJob(f, g)
                 job.orientamento = ori
                 job.ancore = ancore
@@ -3677,6 +3679,14 @@ class MainActivity : Activity() {
             text = "1.0 = scala lineare, come in origine. Tocca il valore per tornare a 2.0. Vale dalla prossima foto o riaprendo un progetto."
             setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
         })
+
+        box.addView(label("BOKEH: RECUPERO AUTOMATICO DEI FILI"))
+        val estesi = prefs.getBoolean("filiEstesi", false)
+        fun setFili(v: Boolean) { prefs.edit().putBoolean("filiEstesi", v).apply(); fillSettings(box) }
+        box.addView(row(
+            btn("Normale\n(solo chiari, brevi)", !estesi) { setFili(false) },
+            btn("Esteso\n(anche scuri, lunghi)", estesi) { setFili(true) }
+        ))
 
         box.addView(label("ANTEPRIMA"))
         fun setFit(c: Boolean) {

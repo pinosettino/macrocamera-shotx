@@ -894,6 +894,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
  */
 object ModelloProfondita {
     @Volatile var contesto: android.content.Context? = null
+    @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
     @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
     private const val LATO = 518
@@ -1033,6 +1034,11 @@ object ModelloProfondita {
             val ell3 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
             val th = mat(); Imgproc.morphologyEx(gr, th, Imgproc.MORPH_TOPHAT, ell7)
             val fili = mat(); Imgproc.threshold(th, fili, 22.0, 255.0, Imgproc.THRESH_BINARY)
+            if (filiEstesi) {                                  // anche le linee scure (zampe, antenne), con soglia più bassa
+                val bh = mat(); Imgproc.morphologyEx(gr, bh, Imgproc.MORPH_BLACKHAT, ell7)
+                val scuri = mat(); Imgproc.threshold(bh, scuri, 14.0, 255.0, Imgproc.THRESH_BINARY)
+                Core.bitwise_or(fili, scuri, fili)
+            }
             val lv = FloatArray(n); lev.get(0, 0, lv)
             val vicino = mat(); vicino.create(h, w, CvType.CV_8U)
             vicino.put(0, 0, ByteArray(n) { if (d[it] > f0 - 0.12f) -1 else 0 })
@@ -1042,7 +1048,16 @@ object ModelloProfondita {
             val seme = mat(); Core.bitwise_and(netto, vicino, seme)
             val ammessi = mat(); Core.bitwise_or(fili, seme, ammessi)
             val cresce = mat(); seme.copyTo(cresce)
-            for (i in 0 until 60) { Imgproc.dilate(cresce, cresce, ell5); Core.bitwise_and(cresce, ammessi, cresce) }
+            val passi = if (filiEstesi) 600 else 60          // ogni passo allunga il filo di circa 2 px
+            var presiPrima = 0
+            for (i in 0 until passi) {
+                Imgproc.dilate(cresce, cresce, ell5); Core.bitwise_and(cresce, ammessi, cresce)
+                if (i % 10 == 9) {                              // ci si ferma quando non cresce più
+                    val ora = Core.countNonZero(cresce)
+                    if (ora == presiPrima) break
+                    presiPrima = ora
+                }
+            }
             val presi = mat(); Core.bitwise_and(cresce, fili, presi)
             Imgproc.dilate(presi, presi, ell3)
             val pf = mat(); presi.convertTo(pf, CvType.CV_32F, 1.0 / 255.0, 0.0)
