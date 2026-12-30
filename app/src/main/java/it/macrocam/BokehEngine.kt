@@ -1129,6 +1129,18 @@ object ModelloProfondita {
             val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
             val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
             val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
+            // Il bordo della foto originale serve agli oggetti pieni. Attorno ai fili lascerebbe un alone
+            // (fondo originale accanto a fondo sfocato): lì si toglie, salvo dove l'oggetto davanti è largo.
+            val pieni = mat(); Imgproc.morphologyEx(ogg, pieni, Imgproc.MORPH_OPEN, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(41.0, 41.0))))
+            val chiari = mat(); Imgproc.morphologyEx(gr, chiari, Imgproc.MORPH_TOPHAT, ell7)
+            Imgproc.threshold(chiari, chiari, 22.0, 255.0, Imgproc.THRESH_BINARY)
+            val scure = mat(); Imgproc.morphologyEx(gr, scure, Imgproc.MORPH_BLACKHAT, ell7)
+            Imgproc.threshold(scure, scure, 14.0, 255.0, Imgproc.THRESH_BINARY)
+            Core.bitwise_or(chiari, scure, chiari)
+            Imgproc.dilate(chiari, chiari, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(17.0, 17.0))))
+            val lontani = mat(); chiari.convertTo(lontani, CvType.CV_32F, -1.0 / 255.0, 1.0)   // 0 attorno alle linee sottili
+            Core.multiply(ogg, lontani, ogg)
+            Core.max(ogg, pieni, ogg)
             Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
             blur(ogg, ogg, 5.0)
             Core.merge(listOf(con, senza, ogg), out)
