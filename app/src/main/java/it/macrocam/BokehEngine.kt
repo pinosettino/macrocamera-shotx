@@ -896,6 +896,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 object ModelloProfondita {
     @Volatile var contesto: android.content.Context? = null
     @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
+    @Volatile var sfondoUniforme = false // tutto ciò che sta dietro il fuoco prende la sfocatura piena; si imposta dall'app
     @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
     @Volatile var dettaglio = false // secondo passaggio della rete ingrandito sul soggetto; si imposta dall'app
@@ -1119,7 +1120,11 @@ object ModelloProfondita {
             val pf = mat(); presi.convertTo(pf, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val prot = mat(); blur(pf, prot, 0.8)
             prot.convertTo(prot, CvType.CV_32F, -1.3, 1.0); clip(prot, 0.0, 1.0)      // 1 - protezione
-            Core.pow(lev, curva, lev)                   // scala dei grigi: i livelli intermedi si avvicinano al nitido
+            if (sfondoUniforme) {                             // dietro il fuoco tutto uguale: fino a 0.05 nitido, da 0.25 sfocatura piena
+                lev.convertTo(lev, CvType.CV_32F, 5.0, -0.25); clip(lev, 0.0, 1.0)
+            } else {
+                Core.pow(lev, curva, lev)                     // scala dei grigi: i livelli intermedi si avvicinano al nitido
+            }
             val senza = mat(); lev.convertTo(senza, CvType.CV_32F, -1.0, 1.0)         // serve al pennello Fili per ripulire
             Core.multiply(lev, prot, lev)
             val con = mat(); lev.convertTo(con, CvType.CV_32F, -1.0, 1.0)             // bianco = nitido
@@ -1129,18 +1134,6 @@ object ModelloProfondita {
             val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
             val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
             val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
-            // Il bordo della foto originale serve agli oggetti pieni. Attorno ai fili lascerebbe un alone
-            // (fondo originale accanto a fondo sfocato): lì si toglie, salvo dove l'oggetto davanti è largo.
-            val pieni = mat(); Imgproc.morphologyEx(ogg, pieni, Imgproc.MORPH_OPEN, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(41.0, 41.0))))
-            val chiari = mat(); Imgproc.morphologyEx(gr, chiari, Imgproc.MORPH_TOPHAT, ell7)
-            Imgproc.threshold(chiari, chiari, 22.0, 255.0, Imgproc.THRESH_BINARY)
-            val scure = mat(); Imgproc.morphologyEx(gr, scure, Imgproc.MORPH_BLACKHAT, ell7)
-            Imgproc.threshold(scure, scure, 14.0, 255.0, Imgproc.THRESH_BINARY)
-            Core.bitwise_or(chiari, scure, chiari)
-            Imgproc.dilate(chiari, chiari, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(17.0, 17.0))))
-            val lontani = mat(); chiari.convertTo(lontani, CvType.CV_32F, -1.0 / 255.0, 1.0)   // 0 attorno alle linee sottili
-            Core.multiply(ogg, lontani, ogg)
-            Core.max(ogg, pieni, ogg)
             Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
             blur(ogg, ogg, 5.0)
             Core.merge(listOf(con, senza, ogg), out)

@@ -2491,6 +2491,7 @@ class MainActivity : Activity() {
             ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
             ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
             ModelloProfondita.dettaglio = prefs.getBoolean("dettaglio", false)
+            ModelloProfondita.sfondoUniforme = prefs.getBoolean("sfondoUniforme", false)
             val job = BokehJob(f, g)
             job.orientamento = ori
             job.ancore = bkAncore.toFloatArray()
@@ -2915,6 +2916,7 @@ class MainActivity : Activity() {
                 ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
                 ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
                 ModelloProfondita.dettaglio = prefs.getBoolean("dettaglio", false)
+                ModelloProfondita.sfondoUniforme = prefs.getBoolean("sfondoUniforme", false)
                 val job = BokehJob(f, g)
                 job.orientamento = ori
                 job.ancore = ancore
@@ -3696,6 +3698,14 @@ class MainActivity : Activity() {
         box.addView(row(
             btn("No", !dettaglio) { setDettaglio(false) },
             btn("Sì", dettaglio) { setDettaglio(true) }
+        ))
+
+        box.addView(label("BOKEH: SFONDO UNIFORME"))
+        val uniforme = prefs.getBoolean("sfondoUniforme", false)
+        fun setUniforme(v: Boolean) { prefs.edit().putBoolean("sfondoUniforme", v).apply(); fillSettings(box) }
+        box.addView(row(
+            btn("No\n(sfumatura graduale)", !uniforme) { setUniforme(false) },
+            btn("Sì\n(sfondo lontano)", uniforme) { setUniforme(true) }
         ))
 
         box.addView(label("ANTEPRIMA"))
