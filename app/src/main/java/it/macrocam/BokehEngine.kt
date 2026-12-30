@@ -24,6 +24,7 @@ import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -897,8 +898,9 @@ object ModelloProfondita {
     @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
     @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
-    @Volatile var lato = 518        // lato dell'ingresso della rete, multiplo di 14; si imposta dall'app
-    @Volatile var msRete = 0L       // durata dell'ultimo calcolo della rete, in millisecondi
+    @Volatile var dettaglio = false // secondo passaggio della rete ingrandito sul soggetto; si imposta dall'app
+    @Volatile var msRete = 0L       // durata dell'ultimo calcolo della rete (uno o due passaggi), in millisecondi
+    private const val LATO = 518    // fisso: il modello accetta solo questa misura
 
     private fun file(): java.io.File {
         val c = contesto ?: throw IllegalStateException("contesto mancante")
@@ -913,36 +915,86 @@ object ModelloProfondita {
         return f
     }
 
-    /** img BGR 8 bit; ritorna la disparità (alta = vicino) alla stessa dimensione. */
-    private fun disparita(img: Mat): FloatArray {
-        val L = lato                    // letto una volta sola: non cambia a metà calcolo
+    /** img BGR 8 bit; ritorna la disparità (alta = vicino) alla stessa dimensione.
+     *  Con «dettaglio» la rete gira anche sul ritaglio (metà lato) attorno a (u, v): lì ogni particolare è grande il doppio. */
+    private fun disparita(img: Mat, u: Float, v: Float): FloatArray {
+        val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
+        return ai.onnxruntime.OrtSession.SessionOptions().use { opt ->
+            opt.setIntraOpNumThreads(4)
+            env.createSession(file().absolutePath, opt).use { s ->
+                val t0 = System.currentTimeMillis()
+                val intera = passaggio(env, s, img)
+                if (dettaglio) {
+                    val w = img.cols(); val h = img.rows()
+                    val cw = w / 2; val ch = h / 2
+                    val x0 = ((u * w).toInt() - cw / 2).coerceIn(0, w - cw)
+                    val y0 = ((v * h).toInt() - ch / 2).coerceIn(0, h - ch)
+                    val roi = img.submat(org.opencv.core.Rect(x0, y0, cw, ch))
+                    val fine = passaggio(env, s, roi)
+                    roi.release()
+                    innesta(intera, w, h, fine, x0, y0, cw, ch)
+                }
+                msRete = System.currentTimeMillis() - t0
+                intera
+            }
+        }
+    }
+
+    private fun passaggio(env: ai.onnxruntime.OrtEnvironment, s: ai.onnxruntime.OrtSession, img: Mat): FloatArray {
         val rgb = Mat(); val small = Mat()
         Imgproc.cvtColor(img, rgb, Imgproc.COLOR_BGR2RGB)
-        Imgproc.resize(rgb, small, Size(L.toDouble(), L.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        val px = ByteArray(L * L * 3); small.get(0, 0, px)
+        Imgproc.resize(rgb, small, Size(LATO.toDouble(), LATO.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        val px = ByteArray(LATO * LATO * 3); small.get(0, 0, px)
         rgb.release(); small.release()
         val media = floatArrayOf(0.485f, 0.456f, 0.406f); val dev = floatArrayOf(0.229f, 0.224f, 0.225f)
-        val n = L * L
+        val n = LATO * LATO
         val buf = java.nio.ByteBuffer.allocateDirect(n * 3 * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
         for (c in 0..2) for (i in 0 until n) buf.put(((px[i * 3 + c].toInt() and 255) / 255f - media[c]) / dev[c])
         buf.rewind()
         val y = FloatArray(n)
-        val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
-        ai.onnxruntime.OrtSession.SessionOptions().use { opt ->
-            opt.setIntraOpNumThreads(4)
-            env.createSession(file().absolutePath, opt).use { s ->
-                ai.onnxruntime.OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, L.toLong(), L.toLong())).use { t ->
-                    val t0 = System.currentTimeMillis()
-                    s.run(mapOf(s.inputNames.first() to t)).use { r -> (r.get(0) as ai.onnxruntime.OnnxTensor).floatBuffer.get(y) }
-                    msRete = System.currentTimeMillis() - t0
-                }
-            }
+        ai.onnxruntime.OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, LATO.toLong(), LATO.toLong())).use { t ->
+            s.run(mapOf(s.inputNames.first() to t)).use { r -> (r.get(0) as ai.onnxruntime.OnnxTensor).floatBuffer.get(y) }
         }
-        val m = Mat(L, L, CvType.CV_32F); m.put(0, 0, y)
+        val m = Mat(LATO, LATO, CvType.CV_32F); m.put(0, 0, y)
         val big = Mat(); Imgproc.resize(m, big, img.size(), 0.0, 0.0, Imgproc.INTER_CUBIC)
         val out = FloatArray(img.rows() * img.cols()); big.get(0, 0, out)
         m.release(); big.release()
         return out
+    }
+
+    /** La mappa del ritaglio ha scala e zero propri: si adattano a quelli della mappa intera e poi si fonde sfumando i bordi. */
+    private fun innesta(intera: FloatArray, w: Int, h: Int, fine: FloatArray, x0: Int, y0: Int, cw: Int, ch: Int) {
+        var a = 1.0; var b = 0.0; var limite = Double.MAX_VALUE; var accordo = 0.0
+        for (giro in 0..1) {                               // il secondo giro ignora i punti in forte disaccordo
+            var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
+            for (r in 0 until ch step 3) for (c in 0 until cw step 3) {
+                val x = fine[r * cw + c].toDouble(); val y = intera[(y0 + r) * w + x0 + c].toDouble()
+                if (Math.abs(a * x + b - y) > limite) continue
+                n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+            }
+            if (n < 100) return
+            val vx = sxx / n - (sx / n) * (sx / n); val vy = syy / n - (sy / n) * (sy / n)
+            val cov = sxy / n - (sx / n) * (sy / n)
+            if (vx <= 0.0 || vy <= 0.0) return
+            a = cov / vx; b = sy / n - a * sx / n
+            accordo = cov / Math.sqrt(vx * vy)
+            limite = 2.0 * Math.sqrt(max(0.0, vy * (1.0 - accordo * accordo)))
+        }
+        if (a <= 0.0 || accordo < 0.6) return             // le due mappe non concordano: resta quella intera
+        val mx = cw * 0.2f; val my = ch * 0.2f
+        for (r in 0 until ch) {
+            var dy = 1f
+            if (y0 > 0) dy = min(dy, r / my)
+            if (y0 + ch < h) dy = min(dy, (ch - 1 - r) / my)
+            for (c in 0 until cw) {
+                var dx = 1f
+                if (x0 > 0) dx = min(dx, c / mx)
+                if (x0 + cw < w) dx = min(dx, (cw - 1 - c) / mx)
+                val p = dx * dx * (3 - 2 * dx) * (dy * dy * (3 - 2 * dy))
+                val i = (y0 + r) * w + x0 + c
+                intera[i] = intera[i] * (1 - p) + (a * fine[r * cw + c] + b).toFloat() * p
+            }
+        }
     }
 
     private fun quantile(v: FloatArray, q: Double): Float {
@@ -972,7 +1024,7 @@ object ModelloProfondita {
     }
 
     private fun mappaDiritta(img: Mat, anc: FloatArray?): Mat {
-        val d = disparita(img)
+        val d = disparita(img, anc?.getOrNull(0) ?: 0.5f, anc?.getOrNull(1) ?: 0.45f)
         val w = img.cols(); val h = img.rows(); val n = w * h
         val lo = quantile(d, 0.01); val scala = max(1e-6, (quantile(d, 0.99) - lo).toDouble()).toFloat()
         for (i in 0 until n) d[i] = ((d[i] - lo) / scala).coerceIn(0f, 1f)
