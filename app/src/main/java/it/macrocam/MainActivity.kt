@@ -1352,16 +1352,29 @@ class MainActivity : Activity() {
         tvTime.setTextColor(if (expSeen && ns > 33_333_333L) 0xFFFFB300.toInt() else Color.WHITE)
     }
 
+    /** Dimensione del testo della barra in alto: misura i comandi visibili con i loro margini veri, così il tempo resta intero. */
     private fun fitHeader() {
-        val avail = hdrV.width - hdrV.paddingLeft - hdrV.paddingRight - dp(34)
-        if (avail <= 0) return
+        val spazio = hdrV.width - hdrV.paddingLeft - hdrV.paddingRight
+        if (spazio <= 0) return
         val m = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT_BOLD; textSize = 100f }
+        var fisso = dp(2)                                  // piccolo margine di sicurezza
         var total = 0f
-        val words = if (compact) arrayOf("ISO: 1600", "BLOCCO WB", "MACRO", "TEMPO: 1:10000")
-            else arrayOf("ISO:", "50", "100", "200", "400", "AUTO", "MACRO", "1:10000")
-        for (w in words) total += m.measureText(w) / 100f
-        val pads = dp(8) * words.size + dp(8)
-        val px = ((avail - pads) / total).coerceIn(dpf(9), dpf(13))
+        for (i in 0 until hdrV.childCount) {
+            val v = hdrV.getChildAt(i)
+            if (v.visibility == View.GONE) continue
+            val lp = v.layoutParams as LinearLayout.LayoutParams
+            fisso += lp.leftMargin + lp.rightMargin
+            if (v !is TextView) { fisso += max(0, lp.width); continue }     // ingranaggio; i distanziatori valgono 0
+            fisso += v.paddingLeft + v.paddingRight
+            val w = when (v) {                             // per i testi che cambiano si riserva il più lungo
+                tvTime -> if (compact) "TEMPO: 1:10000" else "1:10000"
+                tvIsoVal -> "ISO: 1600"
+                else -> v.text.toString()
+            }
+            total += m.measureText(w) / 100f
+        }
+        if (total <= 0f) return
+        val px = ((spazio - fisso) / total).coerceIn(dpf(8), dpf(13))
         for (t in topChips) t.setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
     }
 
@@ -2566,7 +2579,14 @@ class MainActivity : Activity() {
         bkTopBox.visibility = if (on) View.INVISIBLE else View.VISIBLE
         bkEdBar.visibility = if (on) View.VISIBLE else View.GONE
         bkBox.visibility = if (on && !bkLevelsOpen) View.VISIBLE else View.GONE
-        if (::bkSliderO.isInitialized) { bkSliderO.f = bkPhotoF; bkSliderOP.f = bkPhotoF }
+        if (::bkSliderO.isInitialized) {
+            bkSliderO.f = bkPhotoF; bkSliderOP.f = bkPhotoF
+            bkSliderO.visibility = if (bkEraserMode == 7) View.VISIBLE else View.GONE    // O in basso solo con Fili
+            bkBox.post {                                    // il pannello cambia altezza: non deve uscire in alto
+                if (bkBox.top > 0) bkBox.translationY = getSharedPreferences("bokeh_ui", MODE_PRIVATE)
+                    .getFloat("cursoriY", 0f).coerceIn(-bkBox.top.toFloat(), 0f)
+            }
+        }
         fun look(t: TextView, active: Boolean, col: Int) = (t.background as GradientDrawable).setColor(if (active) col else 0xCC2C2C2E.toInt())
         for (t in listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn)) t.visibility = if (bkLightMode) View.VISIBLE else View.GONE   // servono solo alle luci
         look(bkMinusBtn, bkEraserMode == 1, 0xE6C62828.toInt())     // rosso: toglie una luce
