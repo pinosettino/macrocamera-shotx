@@ -511,6 +511,44 @@ class Stage(c: Context) : FrameLayout(c) {
     }
 }
 
+private const val BK_SERIE_MAX = 40        // limite di scatti di una serie (memoria e peso del progetto)
+private const val BK_SERIE_ATTESA = 1000L  // ms in cui il pallino aspetta in alto: si porta il telefono sul cerchio
+private const val BK_SERIE_GIRO = 6000L    // ms per un giro completo
+
+/** Guida della serie: un pallino percorre l'anello (il telefono lo segue); al centro il numero di scatti fatti. */
+class SerieGuida(c: Context) : View(c) {
+    var scatti = 0
+        set(v) { field = v; postInvalidate() }
+    var onGiro: () -> Unit = {}
+    private var t0 = 0L
+    private var fatto = false
+    private val d = c.resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    fun avvia() { t0 = android.os.SystemClock.uptimeMillis(); fatto = false; scatti = 0; visibility = VISIBLE; invalidate() }
+    fun ferma() { visibility = GONE }
+
+    override fun onDraw(cv: Canvas) {
+        val cx = width / 2f; val cy = height / 2f
+        val r = minOf(cx, cy) - 14 * d
+        val q = ((android.os.SystemClock.uptimeMillis() - t0 - BK_SERIE_ATTESA).toFloat() / BK_SERIE_GIRO).coerceIn(0f, 1f)
+        val verde = 0xFF43A047.toInt()
+        p.style = Paint.Style.FILL; p.color = 0x88000000.toInt()
+        cv.drawCircle(cx, cy, r + 13 * d, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 4 * d; p.color = Color.WHITE
+        cv.drawCircle(cx, cy, r, p)
+        p.color = verde; p.strokeWidth = 6 * d
+        cv.drawArc(cx - r, cy - r, cx + r, cy + r, -90f, 360f * q, false, p)
+        val a = Math.toRadians(360.0 * q - 90.0)
+        p.style = Paint.Style.FILL; p.color = if (q >= 1f) verde else 0xFFFFC107.toInt()
+        cv.drawCircle(cx + r * Math.cos(a).toFloat(), cy + r * Math.sin(a).toFloat(), 11 * d, p)
+        p.color = Color.WHITE; p.textAlign = Paint.Align.CENTER; p.typeface = Typeface.DEFAULT_BOLD; p.textSize = 26 * d
+        cv.drawText("$scatti", cx, cy - (p.ascent() + p.descent()) / 2f, p)
+        if (q >= 1f && !fatto) { fatto = true; onGiro() }
+        if (visibility == VISIBLE && q < 1f) postInvalidateOnAnimation()
+    }
+}
+
 class MainActivity : Activity() {
 
     // ---- UI ----
@@ -645,6 +683,13 @@ class MainActivity : Activity() {
     @Volatile private var bkStage = 0                 // 6 = raccolta dei riquadri dopo i due scatti
     private val bkAncore = ArrayList<Float>()         // [u, v, diottrie, mezzo lato] per riquadro; il primo è il soggetto
     private var bkInviaBtn: TextView? = null
+    // serie di scatti in movimento (per recuperare ciò che sta dietro gli oggetti in primo piano)
+    private var bkSerieBtn: TextView? = null
+    @Volatile private var bkSerieOn = false            // serie in corso (sempre dentro la fase 6)
+    @Volatile private var bkSerieWait = false          // si aspetta l'immagine di uno scatto della serie
+    @Volatile private var bkSerie: List<java.io.File> = emptyList()
+    private var bkSerieDir: java.io.File? = null
+    private var bkGuida: SerieGuida? = null
     private lateinit var bkBottomRow: LinearLayout     // riga in basso: messaggio di stato e pulsante Invia
     @Volatile private var bkGen = 0              // cambia a ogni uscita: scarta i risultati arrivati in ritardo
     @Volatile private var bkForceD = 0f          // se > 0, la lente va a questa distanza (diottrie) invece che sul cursore
@@ -810,6 +855,7 @@ class MainActivity : Activity() {
         nSens = prefs.getInt("nsens", 1)
         bokehOn = prefs.getBoolean("bokeh", false)
         bkEngineOk = BokehEngine.init()
+        cacheDir.listFiles()?.filter { it.name.startsWith("serie_") }?.forEach { it.deleteRecursively() }   // serie delle sessioni passate
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
@@ -1439,6 +1485,9 @@ class MainActivity : Activity() {
 
     private fun windowHit(e: MotionEvent): Boolean {
         if ((bkStage != 0 && bkStage != 6) || zoomed || !macroOn || !::tv.isInitialized || tv.width <= 0 || tv.height <= 0) return false
+        // il riquadro non deve rubare il tocco ai pulsanti Serie e Invia
+        if (bkSerieBtn?.let { it.visibility == View.VISIBLE && e.x >= it.left && e.x <= it.right && e.y >= it.top && e.y <= it.bottom } == true) return false
+        if (bkStage == 6 && e.y >= bkBottomRow.top && e.x >= bkBottomRow.left && e.x <= bkBottomRow.right) return false
         val cx = tv.left + P.x * tv.width
         val cy = tv.top + P.y * tv.height
         val hw = tv.width / zoomF / 2f + dpf(14)
@@ -2201,6 +2250,7 @@ class MainActivity : Activity() {
         val bytes = ByteArray(buf.remaining())
         buf.get(bytes)
         img.close()
+        if (bkSerieWait) { bkSerieWait = false; bkSerieSave(bytes); return }
         when (bkStage) {
             1 -> { bkFocusBytes = bytes; bkFocusOri = lastJpegOri; bkStage = 2; bkStartSecond() }
             2 -> { bkBgBytes = bytes; ui.post { bkRaccogli() } }
@@ -2308,19 +2358,125 @@ class MainActivity : Activity() {
             bkInviaBtn = this
         }
         b.text = "Invia (1)"; b.visibility = View.VISIBLE; bkBottomRow.bringToFront()
+        val sb = bkSerieBtn ?: TextView(this).apply {
+            textSize = 15f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xF01565C0.toInt()); setStroke(dp(3), Color.WHITE) }
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { v.parent.requestDisallowInterceptTouchEvent(true); v.isPressed = true; bkSerieStart() }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { v.isPressed = false; bkSerieEnd() }
+                }
+                true
+            }
+            stage.addView(this, FrameLayout.LayoutParams(dp(88), dp(88), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(56) })
+            bkSerieBtn = this
+        }
+        sb.text = "Serie"; sb.visibility = View.VISIBLE; sb.bringToFront()
+        if (bkGuida == null) bkGuida = SerieGuida(this).also { g ->
+            g.visibility = View.GONE
+            g.onGiro = {
+                sb.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                bkMsg("Giro completo: rilascia")
+            }
+            stage.addView(g, FrameLayout.LayoutParams(dp(128), dp(128), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(16) })
+        }
         bkRefreshIcons()
         toast("Metti il riquadro su altri oggetti, metti a fuoco e premi lo scatto. Poi Invia.")
     }
 
     private fun bkInvia() {
         if (bkStage != 6) return
+        bkSerieOn = false
+        bkForceD = 0f
+        bkSerieBtn?.visibility = View.GONE
+        bkGuida?.ferma()
         bkInviaBtn?.visibility = View.GONE
         bkStage = 2
         bkAutoSaveShot()
         bkRefreshIcons()
     }
 
+    // ---- serie di scatti mentre il telefono si muove in cerchio ----
+    private fun bkSerieStart() {
+        if (bkStage != 6 || bkSerieOn || bkSerieWait) return
+        val dir = java.io.File(cacheDir, "serie_" + System.currentTimeMillis()).also { it.mkdirs() }
+        bkSerieDir = dir
+        bkSerie = emptyList()
+        bkSerieOn = true
+        bkForceD = maxOf(bkAncore.getOrElse(2) { focusD }, 0.001f)      // fuoco sul soggetto, come nel primo scatto
+        update()
+        bkSerieBtn?.text = "Rilascia\na fine giro"
+        bkInviaBtn?.visibility = View.GONE
+        bkGuida?.avvia()
+        bkMsg("Segui il pallino, soggetto al centro")
+        val gen = bkGen
+        bg?.postDelayed({ bkSerieShot(gen) }, 250L)           // il tempo per la lente di andare sul soggetto
+    }
+
+    private fun bkSerieShot(gen: Int) {
+        if (!bkSerieOn || gen != bkGen || bkStage != 6) return
+        try {
+            val c = cam ?: throw IllegalStateException("camera chiusa")
+            val s = session ?: throw IllegalStateException("sessione chiusa")
+            val rd = reader ?: throw IllegalStateException("reader chiuso")
+            val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            b.addTarget(rd.surface)
+            fill(b, false)
+            bkApplyLocks(b)                                  // stessa esposizione e stesso bianco del primo scatto
+            if (manualOk && bkExpNs > 16_000_000L && bkIsoV > 0 && isoMax > 0) {
+                // telefono in movimento: tempo al massimo 1/60, compensato con gli ISO
+                val iso = (bkIsoV * (bkExpNs / 16_000_000.0)).toInt().coerceIn(isoMin, isoMax)
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (bkExpNs.toDouble() * bkIsoV / iso).toLong().coerceIn(expMin, expMax))
+            }
+            b.set(CaptureRequest.JPEG_QUALITY, 85.toByte())
+            b.set(CaptureRequest.JPEG_ORIENTATION, lastJpegOri)
+            bkSerieWait = true
+            s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
+                    bkSerieWait = false
+                    runOnUiThread { toast("Serie interrotta: scatto non riuscito"); bkSerieEnd() }
+                }
+            }, bg)
+        } catch (e: Exception) {
+            bkSerieWait = false
+            runOnUiThread { toast("Serie: ${e.message}"); bkSerieEnd() }
+        }
+    }
+
+    private fun bkSerieSave(bytes: ByteArray) {
+        if (!bkSerieOn || bkStage != 6) return               // fermata nel frattempo: l'immagine si scarta
+        val dir = bkSerieDir ?: return
+        try {
+            val f = java.io.File(dir, String.format(Locale.US, "s%02d.jpg", bkSerie.size))
+            f.writeBytes(bytes)
+            bkSerie = bkSerie + f
+        } catch (e: Exception) {
+            runOnUiThread { toast("Serie non salvata: ${e.message}"); bkSerieEnd() }
+            return
+        }
+        val n = bkSerie.size
+        bkGuida?.scatti = n
+        if (n >= BK_SERIE_MAX) runOnUiThread { bkSerieEnd() }
+        else {
+            val gen = bkGen
+            bg?.postDelayed({ bkSerieShot(gen) }, 30L)        // si scatta di continuo finché il pulsante è premuto
+        }
+    }
+
+    private fun bkSerieEnd() {
+        if (!bkSerieOn) return
+        bkSerieOn = false
+        bkForceD = 0f
+        update()
+        bkGuida?.ferma()
+        bkSerieBtn?.text = if (bkSerie.isEmpty()) "Serie" else "Serie\n(${bkSerie.size})"
+        bkInviaBtn?.visibility = View.VISIBLE
+        bkMsg(if (bkSerie.isEmpty()) "Tieni premuto Serie" else "Serie: ${bkSerie.size} scatti")
+    }
+
     private fun onShutter() {
+        if (bkSerieOn) return
         if (bkStage == 6) {                                  // non si scatta: si registra il riquadro
             bkAggiungiAncora()
             val n = bkAncore.size / 4
@@ -2392,6 +2548,7 @@ class MainActivity : Activity() {
     // ---- scatti ----
     private fun bkStart1() {
         bkStage = 1
+        bkSerie = emptyList()
         bkAncore.clear(); bkAggiungiAncora()                 // il soggetto: riquadro e distanza del primo scatto
         bkHaveRes = false
         bkFocusBytes = null
@@ -2849,6 +3006,8 @@ class MainActivity : Activity() {
             put("rings", bkRings); put("ringTol", bkRingTol.toDouble()); put("ancore", org.json.JSONArray().also { a -> for (v in bkAncore) a.put(v.toDouble()) })
             put("strokes", org.json.JSONArray().apply { strokes.forEach { st -> put(org.json.JSONArray().apply { st.forEach { put(it.toDouble()) } }) } })
         }
+        val serie = bkSerie
+        meta.put("serie", serie.size)
         toast("Saving project…")
         Thread {
             try {
@@ -2858,6 +3017,7 @@ class MainActivity : Activity() {
                     z.putNextEntry(java.util.zip.ZipEntry("meta.json")); z.write(meta.toString().toByteArray()); z.closeEntry()
                     z.putNextEntry(java.util.zip.ZipEntry("focus.jpg")); z.write(f); z.closeEntry()
                     z.putNextEntry(java.util.zip.ZipEntry("bg.jpg")); z.write(g); z.closeEntry()
+                    for (s in serie) { z.putNextEntry(java.util.zip.ZipEntry(s.name)); s.inputStream().use { it.copyTo(z) }; z.closeEntry() }
                 }
                 val shared = bkShareProjectCopy(pf)
                 ui.post { toast(if (shared) "Project saved: $name (copy in Download/MacroCamera)" else "Project saved: $name") }
@@ -3013,10 +3173,14 @@ class MainActivity : Activity() {
         Thread {
             try {
                 var meta: org.json.JSONObject? = null; var fb: ByteArray? = null; var gb: ByteArray? = null
+                val dir = java.io.File(cacheDir, "serie_" + System.currentTimeMillis()).also { it.mkdirs() }
+                val serie = ArrayList<java.io.File>()
+                val nomeSerie = Regex("s\\d\\d\\.jpg")
                 java.util.zip.ZipInputStream(src().buffered()).use { z ->
                     var e = z.nextEntry
                     while (e != null) {
                         when (e.name) { "meta.json" -> meta = org.json.JSONObject(String(z.readBytes())); "focus.jpg" -> fb = z.readBytes(); "bg.jpg" -> gb = z.readBytes() }
+                        if (nomeSerie.matches(e.name)) java.io.File(dir, e.name).let { out -> out.outputStream().use { z.copyTo(it) }; serie.add(out) }
                         e = z.nextEntry
                     }
                 }
@@ -3024,6 +3188,7 @@ class MainActivity : Activity() {
                 if (m == null || f == null || g == null) throw Exception("file incompleto")
                 ui.post {
                     bkFocusBytes = f; bkBgBytes = g; bkFocusOri = m.optInt("ori", 0); bkPending = m
+                    bkSerie = serie
                     bkHaveRes = false; bkGen++; bkStage = 2; bkPrepare()
                 }
             } catch (e: Exception) { ui.post { busy = false; toast("Progetto non aperto: ${e.message}") } }
@@ -3353,6 +3518,7 @@ class MainActivity : Activity() {
     /** Riporta tutto allo stato normale (macro pronta a un nuovo scatto). Non salva nulla. */
     private fun bkReset() {
         bkGen++
+        bkSerieOn = false
         bkStage = 0
         bkForceD = 0f
         bkFocusBytes = null
@@ -3367,6 +3533,8 @@ class MainActivity : Activity() {
             if (j != null) bkExec.execute { j.release() }
             bkPrevBusy = false
             bkPrevAgain = false
+            bkSerieBtn?.visibility = View.GONE
+            bkGuida?.ferma()
             if (::bkView.isInitialized) {
                 bkView.setImageDrawable(null)
                 bkView.visibility = View.GONE
