@@ -73,8 +73,6 @@ private const val STROKE_SOFT = 2.0     // sfumatura minima applicata al momento
 private const val B_MAX_FRAC = 0.06     // B=1 -> sfocatura gaussiana aggiuntiva del 6% del lato lungo (121 px su 2016 px)
 private const val B_CURVE = 2.2         // risposta del cursore B: sfocatura = B_MAX_FRAC * cursore^B_CURVE (poca all'inizio, cresce verso la fine)
 
-private const val CURVA_MAPPA = 1.6    // >1 = ciò che è vicino al piano di fuoco sfuma meno; nero e bianco restano (1 = come prima)
-
 private const val NB = 4                // livelli dietro il fuoco (1..4); davanti ce ne sono 2 (-2 e -1)
 
 object BokehEngine {
@@ -896,6 +894,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
  */
 object ModelloProfondita {
     @Volatile var contesto: android.content.Context? = null
+    @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
     private const val LATO = 518
 
@@ -1049,7 +1048,7 @@ object ModelloProfondita {
             val pf = mat(); presi.convertTo(pf, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val prot = mat(); blur(pf, prot, 0.8)
             prot.convertTo(prot, CvType.CV_32F, -1.3, 1.0); clip(prot, 0.0, 1.0)      // 1 - protezione
-            Core.pow(lev, CURVA_MAPPA, lev)                   // scala dei grigi: i livelli intermedi si avvicinano al nitido
+            Core.pow(lev, curva, lev)                   // scala dei grigi: i livelli intermedi si avvicinano al nitido
             val senza = mat(); lev.convertTo(senza, CvType.CV_32F, -1.0, 1.0)         // serve al pennello Fili per ripulire
             Core.multiply(lev, prot, lev)
             val con = mat(); lev.convertTo(con, CvType.CV_32F, -1.0, 1.0)             // bianco = nitido
@@ -1274,7 +1273,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 fillNote = "Profondità non disponibile: ${t.message ?: t.javaClass.simpleName}"
                 auto = Mat(img.rows(), img.cols(), CvType.CV_32F, Scalar(1.0))        // tutto nitido: si può usare il pennello
             }
-            val nitido = Mat(); Imgproc.threshold(auto!!, nitido, 1.0 - Math.pow(0.25, CURVA_MAPPA), 1.0, Imgproc.THRESH_BINARY)
+            val nitido = Mat(); Imgproc.threshold(auto!!, nitido, 1.0 - Math.pow(0.25, ModelloProfondita.curva), 1.0, Imgproc.THRESH_BINARY)
             sbFrac = estimateSb(fw, b, nitido)
             nitido.release(); fw.release()
             comp = Composer(f, b, w, sbFrac)

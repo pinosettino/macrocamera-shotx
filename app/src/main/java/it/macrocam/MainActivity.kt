@@ -2488,6 +2488,7 @@ class MainActivity : Activity() {
         bkExec.execute {
             val cover = makeBmp(f, ori, 4)     // intanto si vede la foto a fuoco, non l'anteprima sfocata
             ui.post { if (gen == bkGen && bkStage >= 3 && cover != null) bkSetBmp(cover) }
+            ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
             val job = BokehJob(f, g)
             job.orientamento = ori
             job.ancore = bkAncore.toFloatArray()
@@ -2909,6 +2910,7 @@ class MainActivity : Activity() {
             var out: ByteArray? = null
             var reason: String? = null
             try {
+                ModelloProfondita.curva = prefs.getFloat("curva", 2.0f).toDouble()
                 val job = BokehJob(f, g)
                 job.orientamento = ori
                 job.ancore = ancore
@@ -3658,6 +3660,23 @@ class MainActivity : Activity() {
                 setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
             })
         }
+
+        box.addView(label("BOKEH: CURVA DELLA MAPPA (PIÙ ALTA = CIÒ CHE È VICINO AL FUOCO SFUMA MENO)"))
+        val curva = prefs.getFloat("curva", 2.0f)
+        fun cambia(passo: Float) {
+            val v = Math.round((curva + passo).coerceIn(1f, 5f) * 10f) / 10f
+            prefs.edit().putFloat("curva", v).apply()
+            fillSettings(box)
+        }
+        box.addView(row(
+            btn("−", false) { cambia(-0.2f) },
+            btn(String.format(Locale.US, "%.1f", curva), true) { cambia(2.0f - curva) },
+            btn("+", false) { cambia(0.2f) }
+        ))
+        box.addView(TextView(this).apply {
+            text = "1.0 = scala lineare, come in origine. Tocca il valore per tornare a 2.0. Vale dalla prossima foto o riaprendo un progetto."
+            setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
+        })
 
         box.addView(label("ANTEPRIMA"))
         fun setFit(c: Boolean) {
