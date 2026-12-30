@@ -664,6 +664,8 @@ class MainActivity : Activity() {
     private var bkGreyF = 0.5f; private var bkPSizeF = 0.3f; private var bkSoftF = 0.5f      // pennello grigio (0..1)
     private fun bkPaintDp() = 3f + 60f * bkPSizeF
     private lateinit var bkPaintBtn: TextView
+    private lateinit var bkCopiaBtn: TextView                 // contagocce della sfocatura = strumento 8
+    private var bkCopiaDa: FloatArray? = null                 // punto di origine (u, v) scelto col primo tocco
     private lateinit var bkFiliBtn: TextView                  // pennello Fili = strumento 7
     private lateinit var bkLevelsBox: LinearLayout
     private lateinit var bkSliderLB: BokehSlider
@@ -1117,6 +1119,12 @@ class MainActivity : Activity() {
             textSize = 12f
             setOnClickListener { bkAim = !bkAim; bkAimMode = 0; bkApplyEditUi(); toast(if (bkAim) "Aim on: the thumb moves the brush from a distance; drag the hook to turn the axis" else "Aim off") }
         }
+        bkCopiaBtn = edBtn("Copia").apply {
+            setOnClickListener {
+                bkLightMode = false; bkCopiaDa = null; bkSetEraser(8)
+                if (bkEraserMode == 8) { if (bkOpen == 0) bkTogglePreview(1); toast("Tocca un punto dello sfondo sfocato bene") }
+            }
+        }
         bkFiliBtn = edBtn("Fili").apply { setOnClickListener { bkLightMode = false; bkSetEraser(7) } }
         bkPaintBtn = edBtn("Paint").apply { setOnClickListener { bkPaintToggle() } }
         // finestra Paint: tono (nero..bianco), dimensione, morbidezza; B = sfocatura del nero, M = bordo tra i due livelli
@@ -1157,7 +1165,7 @@ class MainActivity : Activity() {
         slRow.addView(bkSliderLB, LinearLayout.LayoutParams(0, dp(48), 1f))
         slRow.addView(bkSliderLM, LinearLayout.LayoutParams(0, dp(48), 1f))
         bkLevelsBox.addView(slRow, LinearLayout.LayoutParams(MP, WC))
-        for (riga in listOf<List<TextView>>(listOf(bkPaintBtn, bkFiliBtn, bkLightBtn, bkAimBtn, undoBtn, redoBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn))) {
+        for (riga in listOf<List<TextView>>(listOf(bkPaintBtn, bkFiliBtn, bkCopiaBtn, bkLightBtn, bkAimBtn, undoBtn, redoBtn), listOf(bkMinusBtn, bkPlusBtn, bkSizeBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2602,6 +2610,7 @@ class MainActivity : Activity() {
             bkLevelsBox.visibility = if (on && bkLevelsOpen && !bkOrigView) View.VISIBLE else View.GONE      // con ORIG premuto sparisce, poi riappare
             look(bkPaintBtn, bkEraserMode == 3, 0xE6EF6C00.toInt())
             look(bkFiliBtn, bkEraserMode == 7, 0xE62E7D32.toInt())
+            look(bkCopiaBtn, bkEraserMode == 8, 0xE61565C0.toInt())
         }
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) bkSliderR.visibility = if (bkRings && (bkEraserMode == 0 || bkLightMode)) View.VISIBLE else View.GONE
@@ -2709,7 +2718,7 @@ class MainActivity : Activity() {
     private fun bkAimRefresh() {
         if (!::bkAimView.isInitialized) return
         val v = bkAimView
-        val act = bkAim && bkStage == 4 && bkEraserMode != 0 && bkOpen == 0 && !bkOrigView && bkView.width > 0
+        val act = bkAim && bkStage == 4 && bkEraserMode != 0 && bkEraserMode != 8 && bkOpen == 0 && !bkOrigView && bkView.width > 0
         if (!act) { if (v.on) { v.on = false; v.invalidate() }; return }
         bkAimInit()
         val ux = Math.cos(bkAimTheta.toDouble()).toFloat(); val uy = Math.sin(bkAimTheta.toDouble()).toFloat()
@@ -3226,7 +3235,7 @@ class MainActivity : Activity() {
     private fun bkTouch(e: MotionEvent): Boolean {
         if (bkEraserMode == 7 && bkOpen != 0 && e.actionMasked == MotionEvent.ACTION_DOWN) bkClosePreview()   // con Fili un dito disegna sempre
         if (bkStage != 4) return false
-        val aimAttivo = bkAim && bkEraserMode != 0 && bkOpen == 0
+        val aimAttivo = bkAim && bkEraserMode != 0 && bkEraserMode != 8 && bkOpen == 0
         bkScaleDet.onTouchEvent(e)                                                    // il pinch funziona sempre, anche con Aim
         if (aimAttivo && e.actionMasked != MotionEvent.ACTION_POINTER_DOWN && (e.actionMasked == MotionEvent.ACTION_DOWN || !bkMulti)) return bkAimTouch(e)    // Aim: il pollice muove il pennello a distanza
         if (aimAttivo && e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) { bkAimMode = 0; bkAimPid = -1; bkAimRefresh() }       // un secondo dito: da qui in poi pinch e pan
@@ -3247,6 +3256,10 @@ class MainActivity : Activity() {
                     val c = bkFocus(e); bkPanBy(c[0] - bkLastX, c[1] - bkLastY); bkLastX = c[0]; bkLastY = c[1]
                 } else if (bkMulti && bkEraserMode != 7) {                                // dopo un pizzico, il dito rimasto sposta l'immagine
                     bkPanBy(e.x - bkLastX, e.y - bkLastY); bkLastX = e.x; bkLastY = e.y
+                } else if (bkEraserMode == 8) {                                            // Copia: trascinando si sposta, non si scrive
+                    if (Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(6)) bkMoved = true
+                    if (bkMoved && bkZoom > 1.01f) bkPanBy(e.x - bkLastX, e.y - bkLastY)
+                    bkLastX = e.x; bkLastY = e.y
                 } else if (bkEraserMode != 0 && bkOpen == 0) {
                     if (!bkMoved && Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(3)) {
                         bkMoved = true; bkStrokeAdd(bkDownX, bkDownY)
@@ -3261,7 +3274,8 @@ class MainActivity : Activity() {
                 if (i < e.pointerCount) { bkLastX = e.getX(i); bkLastY = e.getY(i) }
             }
             MotionEvent.ACTION_UP -> {
-                if (!bkMulti && bkEraserMode != 0 && bkOpen == 0) {
+                if (!bkMulti && !bkMoved && bkEraserMode == 8) bkCopiaTocco(e.x, e.y)
+                else if (!bkMulti && bkEraserMode != 0 && bkEraserMode != 8 && bkOpen == 0) {
                     if (!bkMoved) bkStrokeAdd(bkDownX, bkDownY)      // tocco senza trascinare: un colpetto
                     bkStrokeEnd()
                 }
@@ -3269,6 +3283,15 @@ class MainActivity : Activity() {
             MotionEvent.ACTION_CANCEL -> bkStrokeEnd()
         }
         return true
+    }
+
+    /** Contagocce: il primo tocco sceglie la sfocatura buona, i successivi la copiano dove si tocca. */
+    private fun bkCopiaTocco(x: Float, y: Float) {
+        val p = bkViewToMask(x, y) ?: return
+        val da = bkCopiaDa
+        if (da == null) { bkCopiaDa = floatArrayOf(p[0], p[1]); toast("Ora tocca dove la sfocatura è sbagliata"); return }
+        bkStrokes.add(floatArrayOf(903f, da[0], da[1], p[0], p[1])); bkRedo.clear()
+        bkRequestPreview()
     }
 
     /** Anteprima ridotta: si accodano le richieste e si elabora sempre solo l'ultima posizione dei cursori. */

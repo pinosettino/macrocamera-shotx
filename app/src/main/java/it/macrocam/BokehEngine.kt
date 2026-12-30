@@ -1229,9 +1229,86 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
+    private var barriere: Mat? = null                     // fili e contorni nitidi della foto a fuoco (1 = barriera)
+    private var nuclei: Mat? = null                       // solo il corpo dei fili (255), da non toccare mai
+
+    private fun preparaBarriere(img: Mat) {
+        if (barriere != null) return
+        scoped {
+            val gr = mat(); Imgproc.cvtColor(img, gr, Imgproc.COLOR_BGR2GRAY)
+            val k7 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0)))
+            val k3 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
+            val chiari = mat(); Imgproc.morphologyEx(gr, chiari, Imgproc.MORPH_TOPHAT, k7)
+            Imgproc.threshold(chiari, chiari, 22.0, 255.0, Imgproc.THRESH_BINARY)
+            val scuri = mat(); Imgproc.morphologyEx(gr, scuri, Imgproc.MORPH_BLACKHAT, k7)
+            Imgproc.threshold(scuri, scuri, 14.0, 255.0, Imgproc.THRESH_BINARY)
+            Core.bitwise_or(chiari, scuri, chiari)
+            val contorni = mat(); Imgproc.Canny(gr, contorni, 50.0, 120.0)     // nello sfondo sfocato quasi non ce ne sono
+            val tutti = mat(); Core.bitwise_or(chiari, contorni, tutti)
+            Imgproc.dilate(tutti, tutti, k3)
+            nuclei = Mat().also { chiari.copyTo(it) }
+            barriere = Mat().also { Imgproc.threshold(tutti, it, 0.0, 1.0, Imgproc.THRESH_BINARY) }
+        }
+    }
+
+    /**
+     * La zona (0..1) riempita dal tocco [903, uOrigine, vOrigine, u, v]: si allarga dal punto toccato finché non
+     * incontra un filo o un contorno nitido, e comunque non oltre un quarto del lato lungo.
+     */
+    private fun zonaCopia(w: Int, h: Int, st: FloatArray): Mat? {
+        preparaBarriere(imgWork ?: return null)
+        val b = barriere ?: return null
+        val nu = nuclei ?: return null
+        if (b.cols() != w || b.rows() != h || st.size < 5) return null
+        var x = (st[3] * w).toInt().coerceIn(0, w - 1); var y = (st[4] * h).toInt().coerceIn(0, h - 1)
+        val zona = Mat(h, w, CvType.CV_32F, Scalar(0.0))
+        scoped {
+            val muro = mat(); b.copyTo(muro)
+            val fuori = track(Mat(h, w, CvType.CV_8U, Scalar(1.0)))
+            Imgproc.circle(fuori, Point(x.toDouble(), y.toDouble()), max(w, h) / 4, Scalar(0.0), -1)
+            Core.max(muro, fuori, muro)
+            val px = ByteArray(1)
+            var libero = false
+            cerca@ for (r in 0..12) for (dy in -r..r) for (dx in -r..r) {   // tocco su un filo: il punto libero più vicino
+                val qx = (x + dx).coerceIn(0, w - 1); val qy = (y + dy).coerceIn(0, h - 1)
+                muro.get(qy, qx, px)
+                if (px[0].toInt() == 0) { x = qx; y = qy; libero = true; break@cerca }
+            }
+            if (libero) {
+                val mask = mat(); Core.copyMakeBorder(muro, mask, 1, 1, 1, 1, Core.BORDER_CONSTANT, Scalar(1.0))
+                val base = track(Mat.zeros(h, w, CvType.CV_8U))
+                Imgproc.floodFill(base, mask, Point(x.toDouble(), y.toDouble()), Scalar(0.0), Rect(), Scalar(0.0), Scalar(0.0),
+                    4 or Imgproc.FLOODFILL_MASK_ONLY or (255 shl 8))
+                val dentro = track(mask.submat(Rect(1, 1, w, h)))
+                val reg = mat(); Imgproc.threshold(dentro, reg, 128.0, 255.0, Imgproc.THRESH_BINARY)
+                Imgproc.dilate(reg, reg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
+                val noFili = mat(); Core.bitwise_not(nu, noFili)
+                Core.bitwise_and(reg, noFili, reg)                  // si arriva fino al filo, senza toccarlo
+                val f = mat(); reg.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
+                blur(f, zona, 0.8)
+            }
+        }
+        return zona
+    }
+
+    /** Contagocce: la zona toccata prende la sfocatura del punto di origine. */
+    private fun copiaSfocatura(depth: Mat, st: FloatArray) {
+        if (st.size < 5) return
+        val w = depth.cols(); val h = depth.rows()
+        val zona = zonaCopia(w, h, st) ?: return
+        val ox = (st[1] * w).toInt().coerceIn(2, w - 3); val oy = (st[2] * h).toInt().coerceIn(2, h - 3)
+        val v = FloatArray(1); val campioni = FloatArray(25)
+        var i = 0
+        for (dy in -2..2) for (dx in -2..2) { depth.get(oy + dy, ox + dx, v); campioni[i++] = v[0] }
+        campioni.sort()
+        mescola(depth, zona, campioni[12].toDouble())
+        zona.release()
+    }
+
     /** Pennello [502, raggio, tono, morbidezza, punti...]. I codici 410/411 (luci) non toccano la mappa. */
     private fun applicaTratto(depth: Mat, st: FloatArray, sg: Double) {
         if (st[0].toInt() == 900) { ripulisciFascia(depth, st); return }
+        if (st[0].toInt() == 903) { copiaSfocatura(depth, st); return }
         if (st[0].toInt() != 502 || st.size < 6) return
         scoped {
             val a = track(Mat.zeros(depth.rows(), depth.cols(), CvType.CV_32F))
@@ -1404,6 +1481,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 stamp(p, st, 4, st[1], STROKE_SOFT + st[3] * 0.6 * rad, 1.0)
                 mescola(a, p, 0.0)
             }
+            for (st in strokes.orEmpty()) if (st[0].toInt() == 903) zonaCopia(a.cols(), a.rows(), st)?.let {
+                mescola(a, it, 0.0); it.release()                   // lì non si rimette la foto originale
+            }
             c.rimettiBordo(out, a)
         }
     }
@@ -1556,6 +1636,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         autoSenza?.release(); autoSenza = null
         autoBordo?.release(); autoBordo = null
         imgWork?.release(); imgWork = null
+        barriere?.release(); barriere = null
+        nuclei?.release(); nuclei = null
         for (cch in listOf(lvView)) { cch.mappa?.release(); cch.mappa = null; cch.applied.clear() }
     }
 
