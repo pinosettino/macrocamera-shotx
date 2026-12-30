@@ -1305,10 +1305,70 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         zona.release()
     }
 
+    /** La fascia (8 bit, 255 = dentro) percorsa da una passata Alone [904, raggio, punti...]; un tocco è un disco. */
+    private fun fasciaAlone(w: Int, h: Int, st: FloatArray): Pair<Mat, Int> {
+        val raggio = Math.round(st[1] * max(w, h)).coerceIn(6, 30)
+        val m = Mat.zeros(h, w, CvType.CV_8U)
+        var prima: Point? = null
+        var i = 2
+        while (i + 1 < st.size) {
+            val p = Point(st[i].toDouble() * w, st[i + 1].toDouble() * h)
+            Imgproc.circle(m, p, raggio, Scalar(255.0), -1)
+            prima?.let { Imgproc.line(m, it, p, Scalar(255.0), 2 * raggio) }
+            prima = p; i += 2
+        }
+        return Pair(m, raggio)
+    }
+
+    /**
+     * Toglie lo sconfinamento attorno a un filo: nella fascia lo sfondo prende la sfocatura che c'è appena fuori,
+     * le linee sottili restano nitide. Può solo aumentare la sfocatura dello sfondo, mai diminuirla.
+     */
+    private fun togliAlone(depth: Mat, st: FloatArray) {
+        if (st.size < 4) return
+        preparaBarriere(imgWork ?: return)
+        val muro = barriere ?: return
+        val nu = nuclei ?: return
+        val w = depth.cols(); val h = depth.rows()
+        if (muro.cols() != w || muro.rows() != h) return
+        val (fascia, raggio) = fasciaAlone(w, h, st)
+        scoped {
+            track(fascia)
+            val k3 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
+            // peso dei campioni: solo sfondo fuori dalla fascia, lontano da fili, contorni e zone nitide
+            val larga = mat(); Imgproc.dilate(fascia, larga, k3)
+            val peso = mat(); larga.convertTo(peso, CvType.CV_32F, -1.0 / 255.0, 1.0)
+            val libero = mat(); muro.convertTo(libero, CvType.CV_32F, -1.0, 1.0)
+            Core.multiply(peso, libero, peso)
+            val sfocato = mat(); Imgproc.threshold(depth, sfocato, 0.9, 1.0, Imgproc.THRESH_BINARY_INV)
+            Core.multiply(peso, sfocato, peso)
+            val somma = mat(); Core.multiply(depth, peso, somma)
+            val sg = raggio * 1.2
+            blur(somma, somma, sg)
+            val den = mat(); blur(peso, den, sg)
+            val valido = mat(); Imgproc.threshold(den, valido, 0.02, 1.0, Imgproc.THRESH_BINARY)
+            Core.add(den, Scalar(1e-6), den)
+            val attorno = mat(); Core.divide(somma, den, attorno)
+            val nuovo = mat(); Core.min(depth, attorno, nuovo)
+            val f = mat(); fascia.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            blur(f, f, 2.0)
+            Core.multiply(f, valido, f)                             // senza sfondo da campionare non si tocca
+            val d = mat(); Core.subtract(nuovo, depth, d)
+            Core.multiply(d, f, d); Core.add(depth, d, depth)
+            // i fili dentro la fascia tornano nitidi
+            val fili = mat(); Core.bitwise_and(nu, fascia, fili)
+            Imgproc.dilate(fili, fili, k3)
+            val a = mat(); fili.convertTo(a, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            blur(a, a, 0.8)
+            mescola(depth, a, 1.0)
+        }
+    }
+
     /** Pennello [502, raggio, tono, morbidezza, punti...]. I codici 410/411 (luci) non toccano la mappa. */
     private fun applicaTratto(depth: Mat, st: FloatArray, sg: Double) {
         if (st[0].toInt() == 900) { ripulisciFascia(depth, st); return }
         if (st[0].toInt() == 903) { copiaSfocatura(depth, st); return }
+        if (st[0].toInt() == 904) { togliAlone(depth, st); return }
         if (st[0].toInt() != 502 || st.size < 6) return
         scoped {
             val a = track(Mat.zeros(depth.rows(), depth.cols(), CvType.CV_32F))
@@ -1483,6 +1543,11 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             }
             for (st in strokes.orEmpty()) if (st[0].toInt() == 903) zonaCopia(a.cols(), a.rows(), st)?.let {
                 mescola(a, it, 0.0); it.release()                   // lì non si rimette la foto originale
+            }
+            for (st in strokes.orEmpty()) if (st[0].toInt() == 904 && st.size >= 4) {
+                val fascia = track(fasciaAlone(a.cols(), a.rows(), st).first)
+                val f = mat(); fascia.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
+                mescola(a, f, 0.0)                                  // neanche lungo i fili ripassati con Alone
             }
             c.rimettiBordo(out, a)
         }
