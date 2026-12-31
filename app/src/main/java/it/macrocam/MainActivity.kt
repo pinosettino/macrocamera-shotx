@@ -666,6 +666,16 @@ class MainActivity : Activity() {
     private lateinit var bkPaintBtn: TextView
     private lateinit var bkCopiaBtn: TextView                 // contagocce della sfocatura = strumento 8
     private var bkCopiaDa: FloatArray? = null                 // punto di origine (u, v) scelto col primo tocco
+    private val bkLazo = ArrayList<Float>()                   // Copia: contorno che si sta tracciando (coordinate maschera)
+    private val bkLazoPath = android.graphics.Path()          // la sua traccia sullo schermo
+    private val bkLazoDisegno = object : android.graphics.drawable.Drawable() {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.YELLOW }
+        override fun draw(c: Canvas) { p.strokeWidth = dpf(1.5f); c.drawPath(bkLazoPath, p) }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(cf: android.graphics.ColorFilter?) {}
+        @Suppress("OVERRIDE_DEPRECATION")
+        override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+    }
     private lateinit var bkAloneBtn: TextView                 // toglie lo sconfinamento attorno ai fili = strumento 9
     private lateinit var bkFiliBtn: TextView                  // pennello Fili = strumento 7
     private lateinit var bkLevelsBox: LinearLayout
@@ -2601,7 +2611,7 @@ class MainActivity : Activity() {
         bkBox.visibility = if (on && !bkLevelsOpen) View.VISIBLE else View.GONE
         if (::bkSliderO.isInitialized) {
             bkSliderO.f = bkPhotoF; bkSliderOP.f = bkPhotoF
-            bkSliderO.visibility = if (bkEraserMode == 7) View.VISIBLE else View.GONE    // O in basso solo con Fili
+            bkSliderO.visibility = if (bkEraserMode == 7 || bkEraserMode == 3) View.VISIBLE else View.GONE    // O in basso dove si vede la maschera: Fili e Paint
             bkBox.post {                                    // il pannello cambia altezza: non deve uscire in alto
                 if (bkBox.top > 0) bkBox.translationY = getSharedPreferences("bokeh_ui", MODE_PRIVATE)
                     .getFloat("cursoriY", 0f).coerceIn(-bkBox.top.toFloat(), 0f)
@@ -3258,6 +3268,7 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 bkMulti = true
+                bkLazoVia()                                              // due dita: il contorno si annulla
                 if ((bkEraserMode == 7 || bkEraserMode == 9) && bkCur != null) { bkCur = null; bkLast = null; bkRequestPreview() }     // due dita: il giro si annulla
                 bkStrokeEnd()                                        // se c'era un tratto in corso, lo chiude
                 val c = bkFocus(e); bkLastX = c[0]; bkLastY = c[1]
@@ -3269,8 +3280,7 @@ class MainActivity : Activity() {
                     bkPanBy(e.x - bkLastX, e.y - bkLastY); bkLastX = e.x; bkLastY = e.y
                 } else if (bkEraserMode == 8) {                                            // Copia: trascinando si sposta, non si scrive
                     if (Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(6)) bkMoved = true
-                    if (bkMoved && bkZoom > 1.01f) bkPanBy(e.x - bkLastX, e.y - bkLastY)
-                    bkLastX = e.x; bkLastY = e.y
+                    if (bkMoved) bkLazoPunto(e.x, e.y)                  // un dito traccia il contorno, due spostano
                 } else if (bkEraserMode != 0 && (bkOpen == 0 || bkEraserMode == 9)) {   // Alone si usa sull'anteprima
                     if (!bkMoved && Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(3)) {
                         bkMoved = true; bkStrokeAdd(bkDownX, bkDownY)
@@ -3285,15 +3295,46 @@ class MainActivity : Activity() {
                 if (i < e.pointerCount) { bkLastX = e.getX(i); bkLastY = e.getY(i) }
             }
             MotionEvent.ACTION_UP -> {
-                if (!bkMulti && !bkMoved && bkEraserMode == 8) bkCopiaTocco(e.x, e.y)
+                if (!bkMulti && bkMoved && bkEraserMode == 8) bkLazoFine()
+                else if (!bkMulti && !bkMoved && bkEraserMode == 8) bkCopiaTocco(e.x, e.y)
                 else if (!bkMulti && bkEraserMode != 0 && bkEraserMode != 8 && (bkOpen == 0 || bkEraserMode == 9)) {
                     if (!bkMoved) bkStrokeAdd(bkDownX, bkDownY)      // tocco senza trascinare: un colpetto
                     bkStrokeEnd()
                 }
             }
-            MotionEvent.ACTION_CANCEL -> bkStrokeEnd()
+            MotionEvent.ACTION_CANCEL -> { bkLazoVia(); bkStrokeEnd() }
         }
         return true
+    }
+
+    /** Contorno a mano di Copia: si aggiunge un punto e si aggiorna la traccia gialla. */
+    private fun bkLazoPunto(x: Float, y: Float) {
+        if (bkCopiaDa == null) return
+        if (bkLazoPath.isEmpty) {
+            bkViewToMask(bkDownX, bkDownY)?.let { bkLazo.add(it[0]); bkLazo.add(it[1]) }
+            bkLazoPath.moveTo(bkDownX, bkDownY)
+            bkView.overlay.add(bkLazoDisegno)
+        }
+        bkViewToMask(x, y)?.let { bkLazo.add(it[0]); bkLazo.add(it[1]) }
+        bkLazoPath.lineTo(x, y)
+        bkLazoDisegno.setBounds(0, 0, bkView.width, bkView.height)
+        bkView.invalidate()
+    }
+
+    private fun bkLazoVia() {
+        bkLazo.clear(); bkLazoPath.reset()
+        bkView.overlay.remove(bkLazoDisegno); bkView.invalidate()
+    }
+
+    /** Dito alzato: il contorno si chiude da solo e l'area prende la sfocatura di origine. */
+    private fun bkLazoFine() {
+        val da = bkCopiaDa
+        if (da == null) { toast("Prima tocca un punto dello sfondo sfocato bene"); return }
+        if (bkLazo.size >= 6) {
+            bkStrokes.add(floatArrayOf(905f, da[0], da[1]) + bkLazo.toFloatArray()); bkRedo.clear()
+            bkRequestPreview()
+        }
+        bkLazoVia()
     }
 
     /** Contagocce: il primo tocco sceglie la sfocatura buona, i successivi la copiano dove si tocca. */

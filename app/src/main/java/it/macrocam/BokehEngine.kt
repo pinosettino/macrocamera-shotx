@@ -1296,17 +1296,42 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return zona
     }
 
-    /** Contagocce: la zona toccata prende la sfocatura del punto di origine. */
-    private fun copiaSfocatura(depth: Mat, st: FloatArray) {
-        if (st.size < 5) return
+    /** La sfocatura nel punto di origine (st[1], st[2]): mediana di 5x5 pixel. */
+    private fun campione(depth: Mat, st: FloatArray): Double {
         val w = depth.cols(); val h = depth.rows()
-        val zona = zonaCopia(w, h, st) ?: return
         val ox = (st[1] * w).toInt().coerceIn(2, w - 3); val oy = (st[2] * h).toInt().coerceIn(2, h - 3)
         val v = FloatArray(1); val campioni = FloatArray(25)
         var i = 0
         for (dy in -2..2) for (dx in -2..2) { depth.get(oy + dy, ox + dx, v); campioni[i++] = v[0] }
         campioni.sort()
-        mescola(depth, zona, campioni[12].toDouble())
+        return campioni[12].toDouble()
+    }
+
+    /** L'area (0..1) racchiusa dal contorno tracciato a mano [905, uOrigine, vOrigine, punti...]. */
+    private fun zonaContorno(w: Int, h: Int, st: FloatArray): Mat? {
+        if (st.size < 9) return null
+        val punti = Array((st.size - 3) / 2) { Point(st[3 + it * 2].toDouble() * w, st[4 + it * 2].toDouble() * h) }
+        val zona = Mat(h, w, CvType.CV_32F, Scalar(0.0))
+        val poli = org.opencv.core.MatOfPoint(*punti)
+        Imgproc.fillPoly(zona, listOf(poli), Scalar(1.0))
+        poli.release()
+        blur(zona, zona, 0.8)
+        return zona
+    }
+
+    /** Il bordo lo decide la mano: nessun riempimento automatico, dentro il contorno si copia la sfocatura di origine. */
+    private fun copiaContorno(depth: Mat, st: FloatArray) {
+        val zona = zonaContorno(depth.cols(), depth.rows(), st) ?: return
+        mescola(depth, zona, campione(depth, st))
+        zona.release()
+    }
+
+    /** Contagocce: la zona toccata prende la sfocatura del punto di origine. */
+    private fun copiaSfocatura(depth: Mat, st: FloatArray) {
+        if (st.size < 5) return
+        val w = depth.cols(); val h = depth.rows()
+        val zona = zonaCopia(w, h, st) ?: return
+        mescola(depth, zona, campione(depth, st))
         zona.release()
     }
 
@@ -1374,6 +1399,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         if (st[0].toInt() == 900) { ripulisciFascia(depth, st); return }
         if (st[0].toInt() == 903) { copiaSfocatura(depth, st); return }
         if (st[0].toInt() == 904) { togliAlone(depth, st); return }
+        if (st[0].toInt() == 905) { copiaContorno(depth, st); return }
         if (st[0].toInt() != 502 || st.size < 6) return
         scoped {
             val a = track(Mat.zeros(depth.rows(), depth.cols(), CvType.CV_32F))
@@ -1548,6 +1574,9 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             }
             for (st in strokes.orEmpty()) if (st[0].toInt() == 903) zonaCopia(a.cols(), a.rows(), st)?.let {
                 mescola(a, it, 0.0); it.release()                   // lì non si rimette la foto originale
+            }
+            for (st in strokes.orEmpty()) if (st[0].toInt() == 905) zonaContorno(a.cols(), a.rows(), st)?.let {
+                mescola(a, it, 0.0); it.release()
             }
             for (st in strokes.orEmpty()) if (st[0].toInt() == 904 && st.size >= 4) {
                 val fascia = track(fasciaAlone(a.cols(), a.rows(), st).first)
