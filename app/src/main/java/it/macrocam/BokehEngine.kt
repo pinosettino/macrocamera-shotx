@@ -674,6 +674,8 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         }
     }
 
+    var sagoma: Mat? = null                               // vedi BokehJob.autoSagoma
+
     fun build(lv: Lv, sl: DoubleArray, anelli: Boolean = false): Frame {
         val fr = Frame(Mat())
         scoped {
@@ -682,6 +684,12 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             // sorgente della sfocatura: lo sfondo più la zona ricostruita sotto i livelli davanti, senza la fascia di bordo (dove il colore del soggetto sbava)
             val wbgSrc = mat(); if (fdL != null) Core.max(wbg0, fdL, wbgSrc) else wbg0.copyTo(wbgSrc)
             val wbg = mat(); Imgproc.erode(wbgSrc, wbg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
+            // 1 = può colorare lo sfondo (fuori dalle sagome dei corpi pieni)
+            val fuoriSagoma: Mat? = sagoma?.let {
+                val x = mat(); sampleBand(it, ws, hs, 0, 0, ws, hs, x)
+                val y = mat(); x.convertTo(y, CvType.CV_32F, -1.0, 1.0); clip(y, 0.0, 1.0); y
+            }
+            fuoriSagoma?.let { Core.multiply(wbg, it, wbg) }
             // con gli anelli la sfocatura parte da una foto senza le luci originali (sostituite dallo sfondo attorno)
             val src: List<Mat> = if (anelli && circles.isNotEmpty()) {
                 val cl = fsLow.map { val x = mat(); it.copyTo(x); x }
@@ -738,6 +746,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             val lato = (Math.round(9.0 * max(ws, hs) / 1000.0).toInt() or 1).coerceAtLeast(3).toDouble()
             Imgproc.erode(netto, netto, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
             Core.multiply(sfondo, netto, sfondo)
+            fuoriSagoma?.let { Core.multiply(sfondo, it, sfondo) }
             var k = 3.5
             while (k > 0.4) {                                    // dal più lontano al più vicino
                 val sg = max(0.8, sl[6] * Math.pow(k / 4.0, 1.5))
@@ -898,6 +907,7 @@ object ModelloProfondita {
     @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
     @Volatile var sfondoUniforme = false // tutto ciò che sta dietro il fuoco prende la sfocatura piena; si imposta dall'app
     @Volatile var bordo = 2          // foto originale attorno ai soggetti davanti: 2 largo, 1 stretto, 0 nessuno; si imposta dall'app
+    @Volatile var rientro = 0        // di quanti pixel (di lavoro) il confine nitido rientra nei corpi pieni; 0 = come prima
     @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
     @Volatile var dettaglio = false // secondo passaggio della rete ingrandito sul soggetto; si imposta dall'app
@@ -1141,7 +1151,22 @@ object ModelloProfondita {
                 Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
                 blur(ogg, ogg, if (bordo == 1) 1.5 else 5.0)
             }
-            Core.merge(listOf(con, senza, ogg), out)
+            // Rientro: nei corpi pieni il confine nitido arretra di qualche pixel, così accanto al bordo si vede solo sfocato.
+            // Il quarto canale è la sagoma intera: i suoi colori non devono entrare nello sfondo sfocato. I fili non c'entrano.
+            val sagoma = track(Mat.zeros(h, w, CvType.CV_32F))
+            if (rientro > 0) {
+                fun disco(lato: Int) = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato.toDouble(), lato.toDouble())))
+                val pieni = mat(); Imgproc.threshold(con, pieni, 0.6, 1.0, Imgproc.THRESH_BINARY)
+                Imgproc.morphologyEx(pieni, pieni, Imgproc.MORPH_OPEN, disco(25))
+                val zona = mat(); Imgproc.dilate(pieni, zona, disco(2 * rientro + 9)); blur(zona, zona, 2.0)
+                for (m in listOf(con, senza)) {
+                    val r = mat(); Imgproc.erode(m, r, disco(2 * rientro + 1))
+                    Core.subtract(r, m, r); Core.multiply(r, zona, r); Core.add(m, r, m)
+                }
+                Imgproc.dilate(pieni, sagoma, disco(5))
+                ogg.setTo(Scalar(0.0))                              // la foto originale attorno annullerebbe il rientro
+            }
+            Core.merge(listOf(con, senza, ogg, sagoma), out)
         }
         return out
     }
@@ -1159,6 +1184,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     var orientamento = 0                                  // rotazione (gradi) che rende diritta la foto
     private var autoSenza: Mat? = null                    // la stessa senza il recupero dei fili
     private var autoBordo: Mat? = null
+    private var autoSagoma: Mat? = null                   // corpi pieni (col Rientro attivo): non colorano lo sfondo
     private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
     private var sbFrac = 0.006
@@ -1631,6 +1657,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 auto = Mat().also { Core.extractChannel(due, it, 0) }
                 autoSenza = Mat().also { Core.extractChannel(due, it, 1) }
                 autoBordo = Mat().also { Core.extractChannel(due, it, 2) }
+                autoSagoma = Mat().also { Core.extractChannel(due, it, 3) }
                 due.release()
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "profondità", t)
@@ -1641,6 +1668,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             sbFrac = estimateSb(fw, b, nitido)
             nitido.release(); fw.release()
             comp = Composer(f, b, w, sbFrac)
+            comp?.sagoma = autoSagoma
             val scala = 1.0 / sqrt(abs(w[0] * w[4] - w[1] * w[3]))
             diag = String.format(java.util.Locale.US, "Sfondo già sfocato ≈ %.1f%% del lato · scala %.3f · anteprima %d×%d",
                 sbFrac * 100, scala, b.cols(), b.rows())
@@ -1854,6 +1882,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         auto?.release(); auto = null
         autoSenza?.release(); autoSenza = null
         autoBordo?.release(); autoBordo = null
+        autoSagoma?.release(); autoSagoma = null
         imgWork?.release(); imgWork = null
         barriere?.release(); barriere = null
         nuclei?.release(); nuclei = null

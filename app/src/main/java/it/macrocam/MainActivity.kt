@@ -2518,6 +2518,7 @@ class MainActivity : Activity() {
             ModelloProfondita.dettaglio = prefs.getBoolean("dettaglio", false)
             ModelloProfondita.sfondoUniforme = prefs.getBoolean("sfondoUniforme", false)
             ModelloProfondita.bordo = prefs.getInt("bordo", 2)
+            ModelloProfondita.rientro = prefs.getInt("rientro", 0)
             val job = BokehJob(f, g)
             job.orientamento = ori
             job.ancore = bkAncore.toFloatArray()
@@ -2946,6 +2947,7 @@ class MainActivity : Activity() {
                 ModelloProfondita.dettaglio = prefs.getBoolean("dettaglio", false)
                 ModelloProfondita.sfondoUniforme = prefs.getBoolean("sfondoUniforme", false)
                 ModelloProfondita.bordo = prefs.getInt("bordo", 2)
+                ModelloProfondita.rientro = prefs.getInt("rientro", 0)
                 val job = BokehJob(f, g)
                 job.orientamento = ori
                 job.ancore = ancore
@@ -3791,6 +3793,19 @@ class MainActivity : Activity() {
             btn("Stretto", bordo == 1) { setBordo(1) },
             btn("No", bordo == 0) { setBordo(0) }
         ))
+
+        box.addView(label("BOKEH: RIENTRO DEL BORDO (SOLO CORPI PIENI)"))
+        val rientro = prefs.getInt("rientro", 0)
+        fun setRientro(v: Int) { prefs.edit().putInt("rientro", v.coerceIn(0, 12)).apply(); fillSettings(box) }
+        box.addView(row(
+            btn("−", false) { setRientro(rientro - 1) },
+            btn("$rientro", true) { setRientro(0) },
+            btn("+", false) { setRientro(rientro + 1) }
+        ))
+        box.addView(TextView(this).apply {
+            text = "0 = come prima. Sopra lo 0 il bordo rientra nel soggetto e la foto originale attorno non viene rimessa. Tocca il numero per azzerare. Vale riaprendo un progetto."
+            setTextColor(0xFF9A9AA0.toInt()); textSize = 11f; setPadding(0, dp(4), 0, 0)
+        })
 
         box.addView(label("ANTEPRIMA"))
         fun setFit(c: Boolean) {
