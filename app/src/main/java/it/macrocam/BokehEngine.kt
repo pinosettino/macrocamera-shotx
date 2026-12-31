@@ -1376,105 +1376,68 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return Pair(m, raggio)
     }
 
-    /** Passata Alone lungo il bordo di un corpo: contorno agganciato alla foto. */
-    private class Aggancio(val dentro: Mat, val peso: Mat)     // 8 bit: lato del soggetto; 32F: dove vale la correzione
-
-    /**
-     * Se ai due lati della passata la mappa è molto diversa (soggetto da una parte, sfondo dall'altra), cerca vicino
-     * al percorso del dito il salto di colore più netto e continuo. Altrimenti (un filo, o un colpetto) ritorna null.
-     */
-    private fun agganciaBordo(depth: Mat, img: Mat, st: FloatArray, raggio: Int): Aggancio? {
-        val w = depth.cols(); val h = depth.rows()
-        // percorso ricampionato ogni 4 pixel
-        val px = ArrayList<Float>(); val py = ArrayList<Float>()
-        var i = 2
-        while (i + 3 < st.size) {
-            val ax = st[i] * w; val ay = st[i + 1] * h; val bx = st[i + 2] * w; val by = st[i + 3] * h
-            val passi = max(1, (Math.hypot((bx - ax).toDouble(), (by - ay).toDouble()) / 4).toInt())
-            for (q in 0 until passi) { px.add(ax + (bx - ax) * q / passi); py.add(ay + (by - ay) * q / passi) }
-            i += 2
-        }
-        val n = px.size
-        if (n < 10) return null
-        val nx = FloatArray(n); val ny = FloatArray(n)
-        for (s in 0 until n) {
-            val s0 = max(0, s - 4); val s1 = min(n - 1, s + 4)
-            val tx = px[s1] - px[s0]; val ty = py[s1] - py[s0]
-            val len = max(1e-3f, Math.hypot(tx.toDouble(), ty.toDouble()).toFloat())
-            nx[s] = -ty / len; ny[s] = tx / len
-        }
-        // da che parte sta il soggetto
-        val d = FloatArray(w * h); depth.get(0, 0, d)
-        fun indice(x: Float, y: Float) = Math.round(y).coerceIn(0, h - 1) * w + Math.round(x).coerceIn(0, w - 1)
-        var diff = 0.0
-        for (s in 0 until n) for (o in raggio / 2..raggio)
-            diff += d[indice(px[s] + nx[s] * o, py[s] + ny[s] * o)] - d[indice(px[s] - nx[s] * o, py[s] - ny[s] * o)]
-        diff /= n * (raggio - raggio / 2 + 1)
-        if (Math.abs(diff) < 0.35) return null
-        if (diff < 0) for (s in 0 until n) { nx[s] = -nx[s]; ny[s] = -ny[s] }
-        // forza del salto di colore attraverso la passata
-        val gx = FloatArray(w * h * 3); val gy = FloatArray(w * h * 3)
-        scoped {
-            val lab = mat(); Imgproc.cvtColor(img, lab, Imgproc.COLOR_BGR2Lab)
-            val f = mat(); lab.convertTo(f, CvType.CV_32FC3)
-            blur(f, f, 1.2)
-            val sx = mat(); Imgproc.Sobel(f, sx, CvType.CV_32F, 1, 0); sx.get(0, 0, gx)
-            val sy = mat(); Imgproc.Sobel(f, sy, CvType.CV_32F, 0, 1); sy.get(0, 0, gy)
-        }
-        val k = 2 * raggio + 1
-        val forza = Array(n) { FloatArray(k) }
-        for (s in 0 until n) for (j in 0 until k) {
-            val q = indice(px[s] + nx[s] * (j - raggio), py[s] + ny[s] * (j - raggio)) * 3
-            var somma = 0f
-            for (c in 0..2) { val v = gx[q + c] * nx[s] + gy[q + c] * ny[s]; somma += v * v }
-            forza[s][j] = Math.sqrt(somma.toDouble()).toFloat()
-        }
-        val massimi = FloatArray(n) { forza[it].maxOrNull() ?: 0f }.also { it.sort() }
-        val rif = max(1f, massimi[(n * 0.6).toInt()])
-        // il percorso continuo che raccoglie più bordo (programmazione dinamica, scarto massimo 4 pixel per passo)
-        var costo = FloatArray(k) { -min(forza[0][it] / rif, 1f) }
-        val da = Array(n) { IntArray(k) }
-        for (s in 1 until n) {
-            val nuovo = FloatArray(k)
-            for (j in 0 until k) {
-                var best = Float.MAX_VALUE; var bj = j
-                for (q in max(0, j - 4)..min(k - 1, j + 4)) {
-                    val c = costo[q] + Math.abs(j - q) * 0.12f
-                    if (c < best) { best = c; bj = q }
-                }
-                nuovo[j] = best - min(forza[s][j] / rif, 1f); da[s][j] = bj
-            }
-            costo = nuovo
-        }
-        var j = 0
-        for (q in 1 until k) if (costo[q] < costo[j]) j = q
-        val lx = DoubleArray(n); val ly = DoubleArray(n)
-        for (s in n - 1 downTo 0) {
-            lx[s] = (px[s] + nx[s] * (j - raggio)).toDouble(); ly[s] = (py[s] + ny[s] * (j - raggio)).toDouble()
-            j = da[s][j]
-        }
-        // lato del soggetto: fra il bordo trovato e una sua copia spostata all'interno
-        val dentro = Mat.zeros(h, w, CvType.CV_8U)
-        for (s in 0 until n - 1) {
-            val quad = org.opencv.core.MatOfPoint(
-                Point(lx[s], ly[s]), Point(lx[s + 1], ly[s + 1]),
-                Point(lx[s + 1] + nx[s + 1] * 2.0 * raggio, ly[s + 1] + ny[s + 1] * 2.0 * raggio),
-                Point(lx[s] + nx[s] * 2.0 * raggio, ly[s] + ny[s] * 2.0 * raggio))
-            Imgproc.fillConvexPoly(dentro, quad, Scalar(255.0))
-            quad.release()
-        }
-        // la correzione si raccorda alle estremità della passata
-        val peso = Mat.zeros(h, w, CvType.CV_32F)
-        val rampa = FloatArray(n) { min(1f, min(it, n - 1 - it) / 12f) }
-        for (s in (0 until n).sortedBy { rampa[it] })
-            Imgproc.circle(peso, Point(px[s].toDouble(), py[s].toDouble()), raggio + 6, Scalar(rampa[s].toDouble()), -1)
-        blur(peso, peso, 5.0)
-        return Aggancio(dentro, peso)
+    /** La sagoma dei corpi pieni (8 bit) secondo la mappa: nitidi e larghi; i fili non ci entrano. */
+    private fun Scope.corpiPieni(depth: Mat): Mat {
+        val t = mat(); Imgproc.threshold(depth, t, 0.9, 255.0, Imgproc.THRESH_BINARY)
+        val s = mat(); t.convertTo(s, CvType.CV_8U)
+        Imgproc.morphologyEx(s, s, Imgproc.MORPH_OPEN, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(25.0, 25.0))))
+        return s
     }
 
     /**
-     * Passata Alone. Lungo un filo: lo sfondo nella fascia prende la sfocatura che c'è appena fuori e le linee sottili
-     * restano nitide. Lungo il bordo di un corpo: il contorno si aggancia alla foto; dentro resta nitido, fuori sfocato.
+     * Ultimo passaggio per le passate Alone accanto a un corpo: si ridipinge solo la striscia appena fuori dalla
+     * sagoma, con i colori dello sfondo attorno. Maschera e soggetto non cambiano; fuori dalla passata nulla.
+     */
+    private fun ritoccaBordi(out: Mat, strokes: List<FloatArray>?) {
+        val passate = strokes.orEmpty().filter { it[0].toInt() == 904 && it.size >= 4 }
+        if (passate.isEmpty()) return
+        val depth = makeAssign(strokes)
+        val w = depth.cols(); val h = depth.rows()
+        scoped {
+            fun disco(lato: Int) = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato.toDouble(), lato.toDouble())))
+            val fascia = track(Mat.zeros(h, w, CvType.CV_8U))
+            for (st in passate) { val f = track(fasciaAlone(w, h, st).first); Core.max(fascia, f, fascia) }
+            val corpi = corpiPieni(depth)
+            val vicino = mat(); Imgproc.dilate(corpi, vicino, disco(33))          // fin dove arriva la sbavatura
+            Core.bitwise_and(vicino, fascia, vicino)
+            if (Core.countNonZero(vicino) == 0) return@scoped
+            val orlo = mat(); Imgproc.dilate(corpi, orlo, disco(3))
+            val alfa = mat(); vicino.convertTo(alfa, CvType.CV_32F, 1.0 / 255.0, 0.0); blur(alfa, alfa, 3.0)
+            val dentro = mat(); orlo.convertTo(dentro, CvType.CV_32F, 1.0 / 255.0, 0.0); blur(dentro, dentro, 0.8)
+            val fuori = mat(); dentro.convertTo(fuori, CvType.CV_32F, -1.0, 1.0)
+            Core.multiply(alfa, fuori, alfa)
+            // colore: media dello sfondo già sfocato, presa lontano dal soggetto (mai dai suoi pixel né dalla sbavatura)
+            val largo = mat(); Imgproc.dilate(corpi, largo, disco(23))
+            val peso = mat(); largo.convertTo(peso, CvType.CV_32F, -1.0 / 255.0, 1.0)
+            val piccola = mat(); Imgproc.resize(out, piccola, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            val canali = ArrayList<Mat>(); Core.split(piccola, canali); canali.forEach { track(it) }
+            val den = mat(); blur(peso, den, 12.0); Core.add(den, Scalar(1e-6), den)
+            val colori = canali.map { c ->
+                val x = mat(); c.convertTo(x, CvType.CV_32F); Core.multiply(x, peso, x); blur(x, x, 12.0)
+                Core.divide(x, den, x); x
+            }
+            val riempi = mat(); Core.merge(colori, riempi)
+            // si lavora solo sul rettangolo toccato, alla risoluzione dell'immagine
+            val r = Imgproc.boundingRect(vicino)
+            val x0 = max(0, r.x - 8); val y0 = max(0, r.y - 8)
+            val x1 = minOf(w, r.x + r.width + 8); val y1 = minOf(h, r.y + r.height + 8)
+            val kx = out.cols().toDouble() / w; val ky = out.rows().toDouble() / h
+            val grande = Rect((x0 * kx).toInt(), (y0 * ky).toInt(), ((x1 - x0) * kx).toInt(), ((y1 - y0) * ky).toInt())
+            val piccolo = Rect(x0, y0, x1 - x0, y1 - y0)
+            val a = mat(); Imgproc.resize(track(alfa.submat(piccolo)), a, grande.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            val c = mat(); Imgproc.resize(track(riempi.submat(piccolo)), c, grande.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            val a3 = mat(); Core.merge(listOf(a, a, a), a3)
+            val roi = track(out.submat(grande))
+            val so = mat(); roi.convertTo(so, CvType.CV_32F)
+            Core.subtract(c, so, c); Core.multiply(c, a3, c); Core.add(so, c, so)
+            so.convertTo(roi, CvType.CV_8U)
+        }
+        depth.release()
+    }
+
+    /**
+     * Passata Alone lungo un filo: lo sfondo nella fascia prende la sfocatura che c'è appena fuori e le linee sottili
+     * restano nitide. Accanto a un corpo pieno la mappa non si tocca (vedi ritoccaBordi).
      */
     private fun togliAlone(depth: Mat, st: FloatArray) {
         if (st.size < 4) return
@@ -1484,9 +1447,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val w = depth.cols(); val h = depth.rows()
         if (muro.cols() != w || muro.rows() != h) return
         val (fascia, raggio) = fasciaAlone(w, h, st)
-        val bordoCorpo = agganciaBordo(depth, img, st, raggio)
         scoped {
             track(fascia)
+            val sulCorpo = mat(); Core.bitwise_and(corpiPieni(depth), fascia, sulCorpo)
+            if (Core.countNonZero(sulCorpo) > raggio * raggio) return@scoped     // corpo pieno: ci pensa ritoccaBordi
             val k3 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
             // peso dei campioni: solo sfondo fuori dalla fascia, lontano da fili, contorni e zone nitide
             val larga = mat(); Imgproc.dilate(fascia, larga, k3)
@@ -1508,16 +1472,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             Core.multiply(manca, valido, manca)
             Core.subtract(depth, manca, nuovo)
             val f = mat()
-            if (bordoCorpo == null) {
-                fascia.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                blur(f, f, 2.0)
-            } else {
-                track(bordoCorpo.dentro); track(bordoCorpo.peso)
-                bordoCorpo.peso.copyTo(f)
-                val a = mat(); bordoCorpo.dentro.convertTo(a, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                blur(a, a, 1.0)
-                mescola(nuovo, a, 1.0)
-            }
+            fascia.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            blur(f, f, 2.0)
             val d = mat(); Core.subtract(nuovo, depth, d)
             Core.multiply(d, f, d); Core.add(depth, d, depth)
             // i fili dentro la fascia restano nitidi; qui le soglie sono più basse, per non consumare i tratti tenui
@@ -1532,10 +1488,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             Imgproc.dilate(fili, fili, k3)
             val linee = mat(); fili.convertTo(linee, CvType.CV_32F, 1.0 / 255.0, 0.0)
             blur(linee, linee, 0.8)
-            if (bordoCorpo != null) {                              // sul bordo di un corpo: solo linee nel lato soggetto
-                val lato = mat(); bordoCorpo.dentro.convertTo(lato, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                Core.multiply(linee, lato, linee)
-            }
             mescola(depth, linee, 1.0)
         }
     }
@@ -1823,6 +1775,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
             bordoNaturale(c, out, strokes)
+            ritoccaBordi(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
             val bmp = Bitmap.createBitmap(c.W, c.H, Bitmap.Config.ARGB_8888)
@@ -1862,6 +1815,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 y += bh
             }
             bordoNaturale(c, out, strokes)
+            ritoccaBordi(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             val enc = MatOfByte()
             Imgcodecs.imencode(".jpg", out, enc, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
