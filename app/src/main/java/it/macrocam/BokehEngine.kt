@@ -897,6 +897,7 @@ object ModelloProfondita {
     @Volatile var contesto: android.content.Context? = null
     @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
     @Volatile var sfondoUniforme = false // tutto ciò che sta dietro il fuoco prende la sfocatura piena; si imposta dall'app
+    @Volatile var bordo = 2          // foto originale attorno ai soggetti davanti: 2 largo, 1 stretto, 0 nessuno; si imposta dall'app
     @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
     @Volatile var dettaglio = false // secondo passaggio della rete ingrandito sul soggetto; si imposta dall'app
@@ -1134,8 +1135,12 @@ object ModelloProfondita {
             val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
             val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
             val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
-            Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(13.0, 13.0))))
-            blur(ogg, ogg, 5.0)
+            if (bordo == 0) ogg.setTo(Scalar(0.0))
+            else {
+                val lato = if (bordo == 1) 3.0 else 13.0
+                Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
+                blur(ogg, ogg, if (bordo == 1) 1.5 else 5.0)
+            }
             Core.merge(listOf(con, senza, ogg), out)
         }
         return out

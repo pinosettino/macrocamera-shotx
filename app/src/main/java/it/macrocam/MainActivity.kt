@@ -2507,6 +2507,7 @@ class MainActivity : Activity() {
             ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
             ModelloProfondita.dettaglio = prefs.getBoolean("dettaglio", false)
             ModelloProfondita.sfondoUniforme = prefs.getBoolean("sfondoUniforme", false)
+            ModelloProfondita.bordo = prefs.getInt("bordo", 2)
             val job = BokehJob(f, g)
             job.orientamento = ori
             job.ancore = bkAncore.toFloatArray()
@@ -2934,6 +2935,7 @@ class MainActivity : Activity() {
                 ModelloProfondita.filiEstesi = prefs.getBoolean("filiEstesi", false)
                 ModelloProfondita.dettaglio = prefs.getBoolean("dettaglio", false)
                 ModelloProfondita.sfondoUniforme = prefs.getBoolean("sfondoUniforme", false)
+                ModelloProfondita.bordo = prefs.getInt("bordo", 2)
                 val job = BokehJob(f, g)
                 job.orientamento = ori
                 job.ancore = ancore
@@ -3738,6 +3740,15 @@ class MainActivity : Activity() {
         box.addView(row(
             btn("No\n(sfumatura graduale)", !uniforme) { setUniforme(false) },
             btn("Sì\n(sfondo lontano)", uniforme) { setUniforme(true) }
+        ))
+
+        box.addView(label("BOKEH: FOTO ORIGINALE ATTORNO AI SOGGETTI DAVANTI"))
+        val bordo = prefs.getInt("bordo", 2)
+        fun setBordo(v: Int) { prefs.edit().putInt("bordo", v).apply(); fillSettings(box) }
+        box.addView(row(
+            btn("Largo", bordo == 2) { setBordo(2) },
+            btn("Stretto", bordo == 1) { setBordo(1) },
+            btn("No", bordo == 0) { setBordo(0) }
         ))
 
         box.addView(label("ANTEPRIMA"))
