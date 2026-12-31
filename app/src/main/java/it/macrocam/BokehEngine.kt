@@ -439,55 +439,19 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
 
     /** Cerchi (cx, cy, r) in px della seconda foto, rilevati una sola volta con la trasformata di Hough. */
     @Volatile var ringSens = RING_SENS                          // soglia di Hough scelta dal cursore: più bassa = più luci
+    @Volatile var ringGain = 1.0                              // cursore I: moltiplica la luce dei dischi
+    @Volatile var ringSize = 1.0                              // cursore D: moltiplica il diametro dei dischi
     private var cCache: List<DoubleArray>? = null
     private var cSens = Double.NaN
     private val candidates: List<DoubleArray>               // cx, cy, rA, r2
         get() {
             val c0 = cCache
             if (c0 != null && cSens == ringSens) return c0
-            val n = detectCircles(ringSens).map { doubleArrayOf(it[0], it[1], misuraRa(it[0], it[1], it[2]), it[2]) }
+            val n = if (ringSens > 31.5) emptyList() else detectCircles(ringSens).map { doubleArrayOf(it[0], it[1], misuraRa(it[0], it[1], it[2]), it[2]) }
             cCache = n; cSens = ringSens
             return n
         }
-    @Volatile var active: List<DoubleArray>? = null           // luci dopo i ritocchi dell'utente
-    private val circles: List<DoubleArray> get() = active ?: candidates
-
-    private fun distSeg(cx: Double, cy: Double, ax: Double, ay: Double, bx: Double, by: Double): Double {
-        val dx = bx - ax; val dy = by - ay
-        val l2 = dx * dx + dy * dy
-        val t = if (l2 <= 1e-9) 0.0 else (((cx - ax) * dx + (cy - ay) * dy) / l2).coerceIn(0.0, 1.0)
-        return Math.hypot(cx - (ax + t * dx), cy - (ay + t * dy))
-    }
-
-    /** Luci candidate (dal secondo scatto) con i ritocchi: 410 toglie le luci sotto il pennello, 411 ne aggiunge una. */
-    fun lightList(strokes: List<FloatArray>?): List<DoubleArray> {
-        val out = ArrayList<DoubleArray>(candidates.map { it.clone() })
-        val lung = max(W, H).toDouble()
-        for (st in strokes.orEmpty()) {
-            val code = st[0].toInt()
-            if (st.size < 4) continue
-            if (code == 410) {
-                val rr = st[1] * lung
-                // la gomma cancella tutte le luci toccate dal tratto, anche tra un punto campionato e il successivo
-                out.removeAll { l ->
-                    val reach = rr + 0.5 * l[3]
-                    var hit = false
-                    var px0 = Double.NaN; var py0 = 0.0
-                    var i = 2
-                    while (i + 1 < st.size && !hit) {
-                        val px = st[i] * W.toDouble(); val py = st[i + 1] * H.toDouble()
-                        hit = if (px0.isNaN()) Math.hypot(l[0] - px, l[1] - py) <= reach else distSeg(l[0], l[1], px0, py0, px, py) <= reach
-                        px0 = px; py0 = py; i += 2
-                    }
-                    hit
-                }
-            } else if (code == 411) {
-                val px = st[2] * W.toDouble(); val py = st[3] * H.toDouble(); val r2 = max(4.0, st[1] * lung)
-                out.add(doubleArrayOf(px, py, misuraRa(px, py, r2), r2))
-            }
-        }
-        return out
-    }
+    private val circles: List<DoubleArray> get() = candidates
 
     /** Raggio del disco nella foto a fuoco, nello stesso punto: dove la luce supera lo sfondo di almeno un quarto del suo picco. */
     private fun misuraRa(cx: Double, cy: Double, r2: Double): Double {
@@ -605,9 +569,9 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             // resta com'è; con meno sfocatura si rimpicciolisce (nitido), con più si ingrandisce (più tenue).
             val sigRef = max(1.0, sbS / LOW * max(W, H))
             val k0 = (sg / sigRef).coerceIn(0.3, 5.0)
-            val R = r2 * k0; val e = 1.5 * R + 2
+            val R = r2 * k0 * ringSize; val e = 1.5 * R + 2
             if (cc[0] + e < x0 || cc[0] - e > x0 + bw || cc[1] + e < y0 || cc[1] - e > y0 + bh) continue
-            lista.add(doubleArrayOf(cc[0], cc[1], r2, R))
+            lista.add(doubleArrayOf(cc[0], cc[1], r2, R, k0))
         }
         if (lista.isEmpty()) return
         scoped {
@@ -615,6 +579,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             srgbToLinear(bgr)
             for (c in lista) {
                 val cx = c[0]; val cy = c[1]; val r = c[2]; val R = c[3]; val k = R / r
+                val k0 = c[4]                                        // la luminosità non dipende dal cursore D
                 val hh = ceil(1.5 * r).toInt() + 3
                 val sx0 = max(0, cx.toInt() - hh); val sy0 = max(0, cy.toInt() - hh)
                 val sx1 = minOf(W, cx.toInt() + hh + 1); val sy1 = minOf(H, cy.toInt() + hh + 1)
@@ -662,7 +627,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 val occ = track(occl.submat(ry0 - y0, ry1 - y0, rx0 - x0, rx1 - x0))      // il soggetto copre le luci
                 val occ2 = mat(); occ.convertTo(occ2, CvType.CV_32F, 1.0 - RING_OVER, RING_OVER)
                 val wmk = mat(); Core.multiply(mk1, occ2, wmk)
-                wmk.convertTo(wmk, CvType.CV_32F, minOf(2.5, Math.pow(k, -RING_EXP)) * RING_GAIN, 0.0)
+                wmk.convertTo(wmk, CvType.CV_32F, minOf(2.5, Math.pow(k0, -RING_EXP)) * RING_GAIN * ringGain, 0.0)
                 val w3 = mat(); Core.merge(listOf(wmk, wmk, wmk), w3)
                 Core.multiply(light, w3, light)
                 val dst = track(bgr.submat(ry0 - y0, ry1 - y0, rx0 - x0, rx1 - x0))
@@ -1089,6 +1054,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
 
     // Cache delle 6 maschere dei livelli: dopo un nuovo tratto si applica solo quel tratto, non si rifanno tutti da capo.
+    @Volatile var ringGain = 1.0
+    @Volatile var ringSize = 1.0
     @Volatile var ringCount = -1                      // luci rilevate nell'ultima anteprima con gli anelli
     private val lvView = LvCache()                    // maschere per livello a bordo quasi netto: la sfumatura M si aggiunge dopo (ammorbidisci)
 
@@ -1528,9 +1495,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     /** Per disegnare dal vivo: [foto a fuoco, livello inferiore (null nella coppia 0–1), livello superiore].
      *  Le maschere sono a bordo netto, nel canale alfa. Nessuna sfocatura viene calcolata qui. */
-    @Volatile var lastCircles: FloatArray? = null         // luci attive (cx, cy, r nella foto a fuoco), per mostrarle nella modalità LUCI
-
-    fun layers(strokes: List<FloatArray>?, lights: Boolean = false, ringSens: Double = RING_SENS): Array<Bitmap?>? {
+    fun layers(strokes: List<FloatArray>?): Array<Bitmap?>? {
         val c = comp ?: return null
         val m = makeAssign(strokes)
         val res = arrayOfNulls<Bitmap>(2)          // [foto a fuoco, mappa in grigi]
@@ -1547,11 +1512,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 res[1] = bmp(q)
             }
         } finally { m.release() }
-        if (lights) {
-            c.ringSens = ringSens
-            val l = c.lightList(strokes)
-            lastCircles = FloatArray(l.size * 3) { val k = it / 3; when (it % 3) { 0 -> l[k][0].toFloat(); 1 -> l[k][1].toFloat(); else -> l[k][2].toFloat() } }
-        } else lastCircles = null
         return res
     }
 
@@ -1630,8 +1590,8 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
 
     fun preview(tau: Double, lvB: DoubleArray, lvM: DoubleArray, strokes: List<FloatArray>? = null, rings: Boolean = false, ringSens: Double = RING_SENS): Bitmap? {
         val c = comp ?: return null
-        c.ringSens = ringSens
-        if (rings) { c.active = c.lightList(strokes); ringCount = c.numCircles() }
+        c.ringSens = ringSens; c.ringGain = ringGain; c.ringSize = ringSize
+        if (rings) ringCount = c.numCircles()
         val raw = makeAssign(strokes)
         var lvs: Lv? = null
         var fr: Frame? = null
@@ -1667,8 +1627,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val rx = f.cols().toDouble() / p.cols(); val ry = f.rows().toDouble() / p.rows()
             val wF = doubleArrayOf(wPrev[0], wPrev[1], wPrev[2] * rx, wPrev[3], wPrev[4], wPrev[5] * ry)
             c = Composer(f, g, wF, sbFrac)
-            c.ringSens = ringSens
-            if (rings) c.active = c.lightList(strokes)
+            c.ringSens = ringSens; c.ringGain = ringGain; c.ringSize = ringSize
             val rw = makeAssign(strokes); raw = rw
             val sl = sigmasLow(lvB)
             val lv = ammorbidisci(rw, lvM); lvs = lv
