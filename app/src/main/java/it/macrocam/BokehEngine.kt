@@ -674,7 +674,6 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         }
     }
 
-    var sagoma: Mat? = null                               // vedi BokehJob.autoSagoma
 
     fun build(lv: Lv, sl: DoubleArray, anelli: Boolean = false): Frame {
         val fr = Frame(Mat())
@@ -684,12 +683,6 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             // sorgente della sfocatura: lo sfondo più la zona ricostruita sotto i livelli davanti, senza la fascia di bordo (dove il colore del soggetto sbava)
             val wbgSrc = mat(); if (fdL != null) Core.max(wbg0, fdL, wbgSrc) else wbg0.copyTo(wbgSrc)
             val wbg = mat(); Imgproc.erode(wbgSrc, wbg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))))
-            // 1 = può colorare lo sfondo (fuori dalle sagome dei corpi pieni)
-            val fuoriSagoma: Mat? = sagoma?.let {
-                val x = mat(); sampleBand(it, ws, hs, 0, 0, ws, hs, x)
-                val y = mat(); x.convertTo(y, CvType.CV_32F, -1.0, 1.0); clip(y, 0.0, 1.0); y
-            }
-            fuoriSagoma?.let { Core.multiply(wbg, it, wbg) }
             // con gli anelli la sfocatura parte da una foto senza le luci originali (sostituite dallo sfondo attorno)
             val src: List<Mat> = if (anelli && circles.isNotEmpty()) {
                 val cl = fsLow.map { val x = mat(); it.copyTo(x); x }
@@ -746,7 +739,6 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             val lato = (Math.round(9.0 * max(ws, hs) / 1000.0).toInt() or 1).coerceAtLeast(3).toDouble()
             Imgproc.erode(netto, netto, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
             Core.multiply(sfondo, netto, sfondo)
-            fuoriSagoma?.let { Core.multiply(sfondo, it, sfondo) }
             var k = 3.5
             while (k > 0.4) {                                    // dal più lontano al più vicino
                 val sg = max(0.8, sl[6] * Math.pow(k / 4.0, 1.5))
@@ -813,28 +805,6 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         }
     }
 
-    /**
-     * Un oggetto davanti al fuoco ha per natura un bordo sfumato: sfocando solo lo sfondo lo si taglierebbe di netto.
-     * Qui si rimette la foto a fuoco sull'oggetto e sulla sua frangia (alfa 0..1 alla risoluzione di lavoro).
-     */
-    fun rimettiBordo(out: Mat, alfa: Mat) {
-        val bandH = max(16, 1_500_000 / W)
-        var y = 0
-        while (y < H) {
-            val bh = minOf(bandH, H - y)
-            scoped {
-                val a = mat(); sampleBand(alfa, W, H, 0, y, W, bh, a)
-                val orig = mat(); warpBand(fuoco, wm, 1.0, 0, y, W, bh, orig, Imgproc.INTER_LANCZOS4)
-                val a3 = mat(); Core.merge(listOf(a, a, a), a3)
-                val roi = track(out.submat(Rect(0, y, W, bh)))
-                val so = mat(); roi.convertTo(so, CvType.CV_32F)
-                val of = mat(); orig.convertTo(of, CvType.CV_32F)
-                Core.subtract(of, so, of); Core.multiply(of, a3, of); Core.add(so, of, so)
-                so.convertTo(roi, CvType.CV_8U)
-            }
-            y += bh
-        }
-    }
 
     fun warpFocus(dst: Mat) { warpBand(fuoco, wm, 1.0, 0, 0, W, H, dst, Imgproc.INTER_LINEAR) }
 
@@ -904,13 +874,9 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
  */
 object ModelloProfondita {
     @Volatile var contesto: android.content.Context? = null
-    @Volatile var filiEstesi = false   // recupero dei fili anche scuri e per tutta la loro lunghezza; si imposta dall'app
-    @Volatile var sfondoUniforme = false // tutto ciò che sta dietro il fuoco prende la sfocatura piena; si imposta dall'app
-    @Volatile var bordo = 2          // foto originale attorno ai soggetti davanti: 2 largo, 1 stretto, 0 nessuno; si imposta dall'app
-    @Volatile var rientro = 0        // di quanti pixel (di lavoro) il confine nitido rientra nei corpi pieni; 0 = come prima
-    @Volatile var curva = 2.0       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
+    const val CURVA_BASE = 2.5
+    @Volatile var curva = CURVA_BASE       // curva della scala dei grigi: >1 = ciò che è vicino al fuoco sfuma meno (1 = lineare); si imposta dall'app
     private const val NOME = "depth.onnx"
-    @Volatile var dettaglio = false // secondo passaggio della rete ingrandito sul soggetto; si imposta dall'app
     @Volatile var msRete = 0L       // durata dell'ultimo calcolo della rete (uno o due passaggi), in millisecondi
     private const val LATO = 518    // fisso: il modello accetta solo questa misura
 
@@ -927,25 +893,14 @@ object ModelloProfondita {
         return f
     }
 
-    /** img BGR 8 bit; ritorna la disparità (alta = vicino) alla stessa dimensione.
-     *  Con «dettaglio» la rete gira anche sul ritaglio (metà lato) attorno a (u, v): lì ogni particolare è grande il doppio. */
-    private fun disparita(img: Mat, u: Float, v: Float): FloatArray {
+    /** img BGR 8 bit; ritorna la disparità (alta = vicino) alla stessa dimensione. */
+    private fun disparita(img: Mat): FloatArray {
         val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
         return ai.onnxruntime.OrtSession.SessionOptions().use { opt ->
             opt.setIntraOpNumThreads(4)
             env.createSession(file().absolutePath, opt).use { s ->
                 val t0 = System.currentTimeMillis()
                 val intera = passaggio(env, s, img)
-                if (dettaglio) {
-                    val w = img.cols(); val h = img.rows()
-                    val cw = w / 2; val ch = h / 2
-                    val x0 = ((u * w).toInt() - cw / 2).coerceIn(0, w - cw)
-                    val y0 = ((v * h).toInt() - ch / 2).coerceIn(0, h - ch)
-                    val roi = img.submat(org.opencv.core.Rect(x0, y0, cw, ch))
-                    val fine = passaggio(env, s, roi)
-                    roi.release()
-                    innesta(intera, w, h, fine, x0, y0, cw, ch)
-                }
                 msRete = System.currentTimeMillis() - t0
                 intera
             }
@@ -974,41 +929,6 @@ object ModelloProfondita {
         return out
     }
 
-    /** La mappa del ritaglio ha scala e zero propri: si adattano a quelli della mappa intera e poi si fonde sfumando i bordi. */
-    private fun innesta(intera: FloatArray, w: Int, h: Int, fine: FloatArray, x0: Int, y0: Int, cw: Int, ch: Int) {
-        var a = 1.0; var b = 0.0; var limite = Double.MAX_VALUE; var accordo = 0.0
-        for (giro in 0..1) {                               // il secondo giro ignora i punti in forte disaccordo
-            var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
-            for (r in 0 until ch step 3) for (c in 0 until cw step 3) {
-                val x = fine[r * cw + c].toDouble(); val y = intera[(y0 + r) * w + x0 + c].toDouble()
-                if (Math.abs(a * x + b - y) > limite) continue
-                n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
-            }
-            if (n < 100) return
-            val vx = sxx / n - (sx / n) * (sx / n); val vy = syy / n - (sy / n) * (sy / n)
-            val cov = sxy / n - (sx / n) * (sy / n)
-            if (vx <= 0.0 || vy <= 0.0) return
-            a = cov / vx; b = sy / n - a * sx / n
-            accordo = cov / Math.sqrt(vx * vy)
-            limite = 2.0 * Math.sqrt(max(0.0, vy * (1.0 - accordo * accordo)))
-        }
-        if (a <= 0.0 || accordo < 0.6) return             // le due mappe non concordano: resta quella intera
-        val mx = cw * 0.2f; val my = ch * 0.2f
-        for (r in 0 until ch) {
-            var dy = 1f
-            if (y0 > 0) dy = min(dy, r / my)
-            if (y0 + ch < h) dy = min(dy, (ch - 1 - r) / my)
-            for (c in 0 until cw) {
-                var dx = 1f
-                if (x0 > 0) dx = min(dx, c / mx)
-                if (x0 + cw < w) dx = min(dx, (cw - 1 - c) / mx)
-                val p = dx * dx * (3 - 2 * dx) * (dy * dy * (3 - 2 * dy))
-                val i = (y0 + r) * w + x0 + c
-                intera[i] = intera[i] * (1 - p) + (a * fine[r * cw + c] + b).toFloat() * p
-            }
-        }
-    }
-
     private fun quantile(v: FloatArray, q: Double): Float {
         val s = v.copyOf(); s.sort()
         return s[((s.size - 1) * q).toInt()]
@@ -1016,7 +936,7 @@ object ModelloProfondita {
 
     /** img è nell'orientamento del sensore: la rete deve vederla diritta, poi la mappa si rigira. */
     /** ancore = [u, v, diottrie, mezzo lato] per ogni riquadro, coordinate del sensore; il primo è il soggetto. */
-    fun mappa(img: Mat, ori: Int, ancore: FloatArray?): Mat {
+    fun mappa(img: Mat, ori: Int, ancore: FloatArray?, rete: Array<FloatArray?>): Mat {
         val anc = ancore?.copyOf()
         if (anc != null) for (k in 0 until anc.size / 4) {
             val u = anc[4 * k]; val v = anc[4 * k + 1]
@@ -1027,16 +947,16 @@ object ModelloProfondita {
             }
         }
         val giro = when (ori) { 90 -> Core.ROTATE_90_CLOCKWISE; 180 -> Core.ROTATE_180; 270 -> Core.ROTATE_90_COUNTERCLOCKWISE; else -> -1 }
-        if (giro < 0) return mappaDiritta(img, anc)
+        if (giro < 0) return mappaDiritta(img, anc, rete)
         val diritta = Mat(); Core.rotate(img, diritta, giro)
-        val m = mappaDiritta(diritta, anc); diritta.release()
+        val m = mappaDiritta(diritta, anc, rete); diritta.release()
         val indietro = when (ori) { 90 -> Core.ROTATE_90_COUNTERCLOCKWISE; 270 -> Core.ROTATE_90_CLOCKWISE; else -> Core.ROTATE_180 }
         val out = Mat(); Core.rotate(m, out, indietro); m.release()
         return out
     }
 
-    private fun mappaDiritta(img: Mat, anc: FloatArray?): Mat {
-        val d = disparita(img, anc?.getOrNull(0) ?: 0.5f, anc?.getOrNull(1) ?: 0.45f)
+    private fun mappaDiritta(img: Mat, anc: FloatArray?, rete: Array<FloatArray?>): Mat {
+        val d = (rete[0] ?: disparita(img).also { rete[0] = it }).copyOf()      // la rete gira una volta sola per foto
         val w = img.cols(); val h = img.rows(); val n = w * h
         val lo = quantile(d, 0.01); val scala = max(1e-6, (quantile(d, 0.99) - lo).toDouble()).toFloat()
         for (i in 0 until n) d[i] = ((d[i] - lo) / scala).coerceIn(0f, 1f)
@@ -1102,7 +1022,7 @@ object ModelloProfondita {
             val ell3 = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
             val th = mat(); Imgproc.morphologyEx(gr, th, Imgproc.MORPH_TOPHAT, ell7)
             val fili = mat(); Imgproc.threshold(th, fili, 22.0, 255.0, Imgproc.THRESH_BINARY)
-            if (filiEstesi) {                                  // anche le linee scure (zampe, antenne), con soglia più bassa
+            run {                                              // anche le linee scure (zampe, antenne), con soglia più bassa
                 val bh = mat(); Imgproc.morphologyEx(gr, bh, Imgproc.MORPH_BLACKHAT, ell7)
                 val scuri = mat(); Imgproc.threshold(bh, scuri, 14.0, 255.0, Imgproc.THRESH_BINARY)
                 Core.bitwise_or(fili, scuri, fili)
@@ -1116,7 +1036,7 @@ object ModelloProfondita {
             val seme = mat(); Core.bitwise_and(netto, vicino, seme)
             val ammessi = mat(); Core.bitwise_or(fili, seme, ammessi)
             val cresce = mat(); seme.copyTo(cresce)
-            val passi = if (filiEstesi) 600 else 60          // ogni passo allunga il filo di circa 2 px
+            val passi = 600          // ogni passo allunga il filo di circa 2 px
             var presiPrima = 0
             for (i in 0 until passi) {
                 Imgproc.dilate(cresce, cresce, ell5); Core.bitwise_and(cresce, ammessi, cresce)
@@ -1131,7 +1051,7 @@ object ModelloProfondita {
             val pf = mat(); presi.convertTo(pf, CvType.CV_32F, 1.0 / 255.0, 0.0)
             val prot = mat(); blur(pf, prot, 0.8)
             prot.convertTo(prot, CvType.CV_32F, -1.3, 1.0); clip(prot, 0.0, 1.0)      // 1 - protezione
-            if (sfondoUniforme) {                             // dietro il fuoco tutto uguale: fino a 0.05 nitido, da 0.25 sfocatura piena
+            if (curva <= 0.0) {                               // curva 0: dietro il fuoco tutto uguale: fino a 0.05 nitido, da 0.25 sfocatura piena
                 lev.convertTo(lev, CvType.CV_32F, 5.0, -0.25); clip(lev, 0.0, 1.0)
             } else {
                 Core.pow(lev, curva, lev)                     // scala dei grigi: i livelli intermedi si avvicinano al nitido
@@ -1139,34 +1059,7 @@ object ModelloProfondita {
             val senza = mat(); lev.convertTo(senza, CvType.CV_32F, -1.0, 1.0)         // serve al pennello Fili per ripulire
             Core.multiply(lev, prot, lev)
             val con = mat(); lev.convertTo(con, CvType.CV_32F, -1.0, 1.0)             // bianco = nitido
-            // davanti al fuoco: 0 = sul piano di fuoco, 1 = molto vicino. La fascia sfumata del bordo appartiene
-            // all'oggetto e prende la sua stessa sfocatura, così il bordo non diventa mai più netto dell'originale
-            val rf = max(0.05, (quantile(d, 0.98) - f0).toDouble()).toFloat()
-            val crudoF = FloatArray(n) { ((d[it] - f0 - 0.15f * rf) / (0.6f * rf)).coerceIn(0f, 1f) }
-            val fm = mat(); fm.create(h, w, CvType.CV_32F); fm.put(0, 0, crudoF)
-            val ogg = mat(); Imgproc.threshold(fm, ogg, 0.25, 1.0, Imgproc.THRESH_BINARY)
-            if (bordo == 0) ogg.setTo(Scalar(0.0))
-            else {
-                val lato = if (bordo == 1) 3.0 else 13.0
-                Imgproc.dilate(ogg, ogg, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
-                blur(ogg, ogg, if (bordo == 1) 1.5 else 5.0)
-            }
-            // Rientro: nei corpi pieni il confine nitido arretra di qualche pixel, così accanto al bordo si vede solo sfocato.
-            // Il quarto canale è la sagoma intera: i suoi colori non devono entrare nello sfondo sfocato. I fili non c'entrano.
-            val sagoma = track(Mat.zeros(h, w, CvType.CV_32F))
-            if (rientro > 0) {
-                fun disco(lato: Int) = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato.toDouble(), lato.toDouble())))
-                val pieni = mat(); Imgproc.threshold(con, pieni, 0.6, 1.0, Imgproc.THRESH_BINARY)
-                Imgproc.morphologyEx(pieni, pieni, Imgproc.MORPH_OPEN, disco(25))
-                val zona = mat(); Imgproc.dilate(pieni, zona, disco(2 * rientro + 9)); blur(zona, zona, 2.0)
-                for (m in listOf(con, senza)) {
-                    val r = mat(); Imgproc.erode(m, r, disco(2 * rientro + 1))
-                    Core.subtract(r, m, r); Core.multiply(r, zona, r); Core.add(m, r, m)
-                }
-                Imgproc.dilate(pieni, sagoma, disco(5))
-                ogg.setTo(Scalar(0.0))                              // la foto originale attorno annullerebbe il rientro
-            }
-            Core.merge(listOf(con, senza, ogg, sagoma), out)
+            Core.merge(listOf(con, senza), out)
         }
         return out
     }
@@ -1183,11 +1076,10 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
     var ancore: FloatArray? = null                        // riquadri con distanza presi allo scatto
     var orientamento = 0                                  // rotazione (gradi) che rende diritta la foto
     private var autoSenza: Mat? = null                    // la stessa senza il recupero dei fili
-    private var autoBordo: Mat? = null
-    private var autoSagoma: Mat? = null                   // corpi pieni (col Rientro attivo): non colorano lo sfondo
     private var auto: Mat? = null                         // mappa stimata all'apertura
     private var imgWork: Mat? = null                      // foto a fuoco allineata, alla risoluzione della mappa
     private var sbFrac = 0.006
+    private val rete = arrayOfNulls<FloatArray>(1)       // uscita della rete, per rifare la mappa quando cambia la curva
     private var comp: Composer? = null
 
     /** Sfocatura gaussiana aggiuntiva (frazione del lato lungo) per la posizione b del cursore.
@@ -1492,19 +1384,12 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         }
     }
 
-    /** Pennello [502, raggio, tono, morbidezza, punti...]. I codici 410/411 (luci) non toccano la mappa. */
+    /** Tratti dei pennelli; i codici 410/411 (luci) non toccano la mappa. */
     private fun applicaTratto(depth: Mat, st: FloatArray, sg: Double) {
         if (st[0].toInt() == 900) { ripulisciFascia(depth, st); return }
         if (st[0].toInt() == 903) { copiaSfocatura(depth, st); return }
         if (st[0].toInt() == 904) { togliAlone(depth, st); return }
         if (st[0].toInt() == 905) { copiaContorno(depth, st); return }
-        if (st[0].toInt() != 502 || st.size < 6) return
-        scoped {
-            val a = track(Mat.zeros(depth.rows(), depth.cols(), CvType.CV_32F))
-            val rad = st[1] * max(depth.cols(), depth.rows()).toDouble()
-            stamp(a, st, 4, st[1], sg + st[3] * 0.6 * rad, 1.0)
-            mescola(depth, a, st[2].toDouble())
-        }
     }
 
 
@@ -1605,22 +1490,19 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val img = Mat(); Imgproc.resize(fw, img, lavoro, 0.0, 0.0, Imgproc.INTER_AREA)
             imgWork = img
             try {
-                val due = ModelloProfondita.mappa(img, orientamento, ancore)
+                val due = ModelloProfondita.mappa(img, orientamento, ancore, rete)
                 auto = Mat().also { Core.extractChannel(due, it, 0) }
                 autoSenza = Mat().also { Core.extractChannel(due, it, 1) }
-                autoBordo = Mat().also { Core.extractChannel(due, it, 2) }
-                autoSagoma = Mat().also { Core.extractChannel(due, it, 3) }
                 due.release()
             } catch (t: Throwable) {
                 android.util.Log.e("Bokeh", "profondità", t)
                 fillNote = "Profondità non disponibile: ${t.message ?: t.javaClass.simpleName}"
                 auto = Mat(img.rows(), img.cols(), CvType.CV_32F, Scalar(1.0))        // tutto nitido: si può usare il pennello
             }
-            val nitido = Mat(); Imgproc.threshold(auto!!, nitido, 1.0 - Math.pow(0.25, ModelloProfondita.curva), 1.0, Imgproc.THRESH_BINARY)
+            val nitido = Mat(); Imgproc.threshold(auto!!, nitido, 1.0 - Math.pow(0.25, ModelloProfondita.CURVA_BASE), 1.0, Imgproc.THRESH_BINARY)
             sbFrac = estimateSb(fw, b, nitido)
             nitido.release(); fw.release()
             comp = Composer(f, b, w, sbFrac)
-            comp?.sagoma = autoSagoma
             val scala = 1.0 / sqrt(abs(w[0] * w[4] - w[1] * w[3]))
             diag = String.format(java.util.Locale.US, "Sfondo già sfocato ≈ %.1f%% del lato · scala %.3f · anteprima %d×%d",
                 sbFrac * 100, scala, b.cols(), b.rows())
@@ -1629,6 +1511,19 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             failReason = t.message ?: t.javaClass.simpleName
             return false
         }
+    }
+
+    /** Rifà la mappa con un'altra curva senza ripassare dalla rete; i ritocchi si riapplicano da soli. */
+    fun aggiornaCurva(v: Double) {
+        ModelloProfondita.curva = v
+        val img = imgWork ?: return
+        if (rete[0] == null) return
+        val due = ModelloProfondita.mappa(img, orientamento, ancore, rete)
+        auto?.release(); autoSenza?.release()
+        auto = Mat().also { Core.extractChannel(due, it, 0) }
+        autoSenza = Mat().also { Core.extractChannel(due, it, 1) }
+        due.release()
+        lvView.mappa?.release(); lvView.mappa = null; lvView.applied.clear()
     }
 
     /** Per disegnare dal vivo: [foto a fuoco, livello inferiore (null nella coppia 0–1), livello superiore].
@@ -1660,32 +1555,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return res
     }
 
-
-    /** Bordo naturale degli oggetti davanti (anche con D a zero). Il pennello scuro li lascia sfocare. */
-    private fun bordoNaturale(c: Composer, out: Mat, strokes: List<FloatArray>?) {
-        val base = autoBordo ?: return
-        scoped {
-            val a = mat(); base.copyTo(a)
-            for (st in strokes.orEmpty()) if (st[0].toInt() == 502 && st.size >= 6 && st[2] <= 0.5f) {
-                val p = track(Mat.zeros(a.rows(), a.cols(), CvType.CV_32F))
-                val rad = st[1] * max(a.cols(), a.rows()).toDouble()
-                stamp(p, st, 4, st[1], STROKE_SOFT + st[3] * 0.6 * rad, 1.0)
-                mescola(a, p, 0.0)
-            }
-            for (st in strokes.orEmpty()) if (st[0].toInt() == 903) zonaCopia(a.cols(), a.rows(), st)?.let {
-                mescola(a, it, 0.0); it.release()                   // lì non si rimette la foto originale
-            }
-            for (st in strokes.orEmpty()) if (st[0].toInt() == 905) zonaContorno(a.cols(), a.rows(), st)?.let {
-                mescola(a, it, 0.0); it.release()
-            }
-            for (st in strokes.orEmpty()) if (st[0].toInt() == 904 && st.size >= 4) {
-                val fascia = track(fasciaAlone(a.cols(), a.rows(), st).first)
-                val f = mat(); fascia.convertTo(f, CvType.CV_32F, 1.0 / 255.0, 0.0)
-                mescola(a, f, 0.0)                                  // neanche lungo i fili ripassati con Alone
-            }
-            c.rimettiBordo(out, a)
-        }
-    }
 
     private var rispostaFili: FloatArray? = null          // quanto ogni pixel somiglia a una linea sottile, chiara o scura
     private val percorsiFili = java.util.IdentityHashMap<FloatArray, FloatArray>()
@@ -1774,7 +1643,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             fr = c.build(lv, sl, rings)
             if (rings) c.preparaAnelli(fr, raw)                  // le luci si assegnano con le maschere a bordo netto: M0/Mn non le cambiano
             c.renderBand(fr, lv, 0, 0, c.W, c.H, out, rings)
-            bordoNaturale(c, out, strokes)
             ritoccaBordi(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             Imgproc.cvtColor(out, rgba, Imgproc.COLOR_BGR2RGBA)
@@ -1814,7 +1682,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
                 c.renderBand(fr, lv, 0, y, c.W, bh, out, rings)
                 y += bh
             }
-            bordoNaturale(c, out, strokes)
             ritoccaBordi(out, strokes)
             c.disegnaFili(out, percorsi(strokes))
             val enc = MatOfByte()
@@ -1835,8 +1702,6 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         pb?.release(); pb = null
         auto?.release(); auto = null
         autoSenza?.release(); autoSenza = null
-        autoBordo?.release(); autoBordo = null
-        autoSagoma?.release(); autoSagoma = null
         imgWork?.release(); imgWork = null
         barriere?.release(); barriere = null
         nuclei?.release(); nuclei = null
