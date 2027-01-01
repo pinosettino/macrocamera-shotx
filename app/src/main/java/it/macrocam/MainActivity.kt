@@ -698,6 +698,7 @@ class MainActivity : Activity() {
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private val bkLiveExec = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var bkPending: org.json.JSONObject? = null                 // impostazioni di un progetto in apertura
+    private var bkInInvio = false                                      // si sta passando a WhatsApp: la pausa non deve salvare nulla
     private var bkImportata = false                                    // foto caricata da file, non scattata
     private var bkSavedSig: Int? = null              // stato dei ritocchi all'ultimo salvataggio (null = mai salvato)
     private var bkRings = false                       // anelli dei punti luce (visibili in anteprima e nel salvataggio)
@@ -847,6 +848,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        bkInInvio = false
         if (showingCrash) return
         bgT = HandlerThread("cam").also { it.start() }
         bg = Handler(bgT!!.looper)
@@ -2352,11 +2354,12 @@ class MainActivity : Activity() {
 
     private fun bkAskSave(exit: Boolean = false) {
         if (bkDlg?.isShowing == true) return
-        bkDlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        val d = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setNegativeButton("Continua", null)
             .setMessage(if (exit) "Salvare la foto e uscire?" else "Salvare la foto? Resti nel ritocco.")
-            .setNeutralButton("WhatsApp") { _, _ -> bkSave(exit, true) }        // salva e apre direttamente WhatsApp
-            .setPositiveButton("Salva") { _, _ -> bkSave(exit) }.show()
+            .setPositiveButton("Salva") { _, _ -> bkSave(exit) }
+        if (!exit) d.setNeutralButton("WhatsApp") { _, _ -> bkAnteprimaWhatsApp() }    // manda l'anteprima, senza salvare
+        bkDlg = d.show()
     }
 
     /** Icona in basso a destra: attiva/disattiva il filtro, oppure (ESC) chiede di uscire dalla regolazione. */
@@ -3238,7 +3241,7 @@ class MainActivity : Activity() {
     /** "Impronta" dello stato di lavoro: serve a sapere se ci sono modifiche non ancora salvate. */
     private fun bkSig(): Int = listOf(bkStrokes.size, bkStrokes.sumOf { it.contentHashCode() }, bkTau, bkLvB.toList(), bkLvM.toList(), bkRings, bkRingTol, bkRingI, bkRingD, bkCurva).hashCode()
 
-    private fun bkSave(exitAfter: Boolean = false, whatsapp: Boolean = false) {
+    private fun bkSave(exitAfter: Boolean = false) {
         if (bkStage != 4) return
         val job = bkJob ?: return
         val f = bkFocusBytes ?: return
@@ -3276,7 +3279,6 @@ class MainActivity : Activity() {
                     ui.postDelayed(hidePrompt, 7000)
                 } else toast("Salvataggio non riuscito")
                 if (out == null) toast("Bokeh non riuscito: $reason")
-                if (whatsapp && uriB != null) bkInviaWhatsApp(uriB)
                 if (exitAfter && last != null) { bkReset(); busy = false }
                 else {                                   // si resta nel ritocco: si può modificare e salvare ancora
                     if (last != null) bkSavedSig = sig
@@ -3285,6 +3287,29 @@ class MainActivity : Activity() {
                     bkApplyEditUi()
                     bkRefreshIcons()
                 }
+            }
+        }
+    }
+
+    /** Prepara l'anteprima in un file temporaneo privato (non va in galleria) e la passa a WhatsApp. */
+    private fun bkAnteprimaWhatsApp() {
+        if (bkStage != 4) return
+        val job = bkJob ?: return
+        val tau = bkTau; val lvB = bkLvB.clone(); val lvM = bkLvM.clone()
+        val st = bkStrokesSnapshot(); val rings = bkRings; val ringSens = 32.0 - 24.0 * bkRingTol
+        val gain = bkGain(); val size = bkSize(); val ori = bkFocusOri; val gen = bkGen
+        toast("Preparo l'anteprima…")
+        bkExec.execute {
+            var errore: String? = null
+            try {
+                job.ringGain = gain; job.ringSize = size
+                val bmp = job.preview(tau, lvB, lvM, st, rings, ringSens)?.let { rotateBmp(it, ori) } ?: throw Exception("anteprima vuota")
+                java.io.File(cacheDir, FotoProvider.NOME).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            } catch (t: Throwable) { errore = t.message ?: t.javaClass.simpleName }
+            ui.post {
+                if (gen != bkGen || bkStage != 4) return@post
+                if (errore != null) toast("Invio non riuscito: $errore")
+                else bkInviaWhatsApp(Uri.parse("content://$packageName.foto/${FotoProvider.NOME}"))
             }
         }
     }
@@ -3299,9 +3324,10 @@ class MainActivity : Activity() {
                 clipData = android.content.ClipData.newRawUri("foto", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            try { startActivity(i); return } catch (e: Exception) { android.util.Log.w("Bokeh", "invio a $app", e) }
+            try { bkInInvio = true; startActivity(i); return } catch (e: Exception) { android.util.Log.w("Bokeh", "invio a $app", e) }
         }
-        toast("WhatsApp non disponibile: la foto è comunque salvata")
+        bkInInvio = false
+        toast("WhatsApp non disponibile")
     }
 
     /** Riporta tutto allo stato normale (macro pronta a un nuovo scatto). Non salva nulla. */
@@ -3369,7 +3395,7 @@ class MainActivity : Activity() {
         if (bkStage == 5) return                      // il salvataggio finisce da solo
         if (bkStage == 3 || bkStage == 4) {           // il lavoro resta aperto; la foto a fuoco va comunque in salvo
             val f = bkFocusBytes
-            if (f != null && bkFocusUri == null && !bkImportata) bkFocusUri = try { saveJpeg(f) } catch (e: Exception) { null }
+            if (f != null && bkFocusUri == null && !bkImportata && !bkInInvio) bkFocusUri = try { saveJpeg(f) } catch (e: Exception) { null }
             return
         }
         if (bkFocusBytes != null) bkExitSaveFocus() else { bkReset(); busy = false }
@@ -3670,4 +3696,25 @@ class MainActivity : Activity() {
         prefs.edit().putString("tree", u.toString()).apply()
         if (dlg?.isShowing == true) settingsBox?.let { fillSettings(it) }
     }
+}
+
+/** Presta a WhatsApp l'unico file temporaneo dell'anteprima, in sola lettura. */
+class FotoProvider : android.content.ContentProvider() {
+    companion object { const val NOME = "anteprima.jpg" }
+    private fun file() = java.io.File(context!!.cacheDir, NOME)
+    override fun onCreate() = true
+    override fun getType(uri: android.net.Uri) = "image/jpeg"
+    override fun openFile(uri: android.net.Uri, mode: String): android.os.ParcelFileDescriptor =
+        android.os.ParcelFileDescriptor.open(file(), android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+    override fun query(uri: android.net.Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): android.database.Cursor {
+        val cols = projection ?: arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE)
+        return android.database.MatrixCursor(cols).apply {
+            addRow(cols.map<String, Any?> {
+                when (it) { android.provider.OpenableColumns.DISPLAY_NAME -> NOME; android.provider.OpenableColumns.SIZE -> file().length(); else -> null }
+            }.toTypedArray())
+        }
+    }
+    override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
+    override fun delete(uri: android.net.Uri, selection: String?, args: Array<out String>?) = 0
+    override fun update(uri: android.net.Uri, values: android.content.ContentValues?, selection: String?, args: Array<out String>?) = 0
 }
