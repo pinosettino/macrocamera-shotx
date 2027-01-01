@@ -698,6 +698,7 @@ class MainActivity : Activity() {
     private var bkMode = 0                            // ultima scelta: è quella che viene salvata (0 = mai scelta)
     private val bkLiveExec = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var bkPending: org.json.JSONObject? = null                 // impostazioni di un progetto in apertura
+    private var bkImportata = false                                    // foto caricata da file, non scattata
     private var bkSavedSig: Int? = null              // stato dei ritocchi all'ultimo salvataggio (null = mai salvato)
     private var bkRings = false                       // anelli dei punti luce (visibili in anteprima e nel salvataggio)
     private lateinit var bkRingBtn: TextView
@@ -2386,6 +2387,7 @@ class MainActivity : Activity() {
     // ---- scatti ----
     private fun bkStart1() {
         bkStage = 1
+        bkImportata = false
         bkAncore.clear(); bkAggiungiAncora()                 // il soggetto: riquadro e distanza del primo scatto
         bkHaveRes = false
         bkFocusBytes = null
@@ -2480,8 +2482,8 @@ class MainActivity : Activity() {
                 if (gen != bkGen || bkStage != 3) { bkExec.execute { job.release() }; return@post }
                 if (!ok) {
                     bkExec.execute { job.release() }
-                    toast("Bokeh non riuscito ($reason): salvo la foto a fuoco")
-                    bkExitSaveFocus()
+                    if (bkImportata) { toast("Bokeh non riuscito ($reason)"); bkReset(); busy = false }      // la foto c'è già: niente copia
+                    else { toast("Bokeh non riuscito ($reason): salvo la foto a fuoco"); bkExitSaveFocus() }
                     return@post
                 }
                 bkJob = job
@@ -2774,7 +2776,9 @@ class MainActivity : Activity() {
         if (bkStage != 4) return
         if (bkDlg?.isShowing == true) return
         bkDlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setItems(arrayOf("Save project", "Open project")) { _, i -> if (i == 0) bkSaveProject() else bkProjectOpenWindow() }
+            .setItems(arrayOf("Save project", "Open project", "Carica foto")) { _, i ->
+                when (i) { 0 -> bkSaveProject(); 1 -> bkProjectOpenWindow(); else -> bkBrowsePhoto() }
+            }
             .setNegativeButton("Cancel", null).show()
     }
 
@@ -2828,6 +2832,7 @@ class MainActivity : Activity() {
         })
         dlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle("Open project").setView(scroll)
             .setNeutralButton("Browse files…") { _, _ -> bkBrowseProject() }
+            .setPositiveButton("Carica foto") { _, _ -> bkBrowsePhoto() }
             .setNegativeButton("Cancel", null).show()
         dlg.setOnDismissListener { ex.shutdownNow() }
         return true
@@ -2838,6 +2843,53 @@ class MainActivity : Activity() {
     private fun bkBrowseProject() {
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
         try { startActivityForResult(i, 8) } catch (e: Exception) { toast("No file browser available") }
+    }
+
+    /** Sceglie una foto già esistente, da usare sia come foto a fuoco sia come sfondo. */
+    @Suppress("DEPRECATION")
+    private fun bkBrowsePhoto() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "image/*" }
+        try { startActivityForResult(i, 9) } catch (e: Exception) { toast("No file browser available") }
+    }
+
+    /** Come bkOpenProject: se ci sono ritocchi non salvati chiede conferma. */
+    private fun bkOpenPhoto(uri: android.net.Uri) {
+        if (bkStage == 4) {
+            val dirty = bkStrokes.isNotEmpty() && (bkSavedSig == null || bkSavedSig != bkSig())
+            val go = { bkReset(); busy = false; bkLoadPhoto(uri) }
+            if (!dirty) go()
+            else AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setMessage("Scartare i ritocchi e caricare la foto?")
+                .setPositiveButton("Carica") { _, _ -> go() }.setNegativeButton("Cancel", null).show()
+        } else bkLoadPhoto(uri)
+    }
+
+    private fun bkLoadPhoto(uri: android.net.Uri) {
+        busy = true
+        toast("Carico la foto…")
+        Thread {
+            try {
+                var b = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                var ori = 0
+                if (b.size > 2 && b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte()) {
+                    // JPEG: si tiene com'è (con il suo EXIF) e si legge la rotazione
+                    val tmp = java.io.File(cacheDir, "import.jpg").apply { writeBytes(b) }
+                    ori = when (android.media.ExifInterface(tmp.path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                        3 -> 180; 6 -> 90; 8 -> 270; else -> 0
+                    }
+                    tmp.delete()
+                } else {                                            // PNG e altri formati: diventano JPEG
+                    val bm = BitmapFactory.decodeByteArray(b, 0, b.size) ?: throw Exception("formato non leggibile")
+                    b = java.io.ByteArrayOutputStream().also { bm.compress(Bitmap.CompressFormat.JPEG, 95, it) }.toByteArray()
+                    bm.recycle()
+                }
+                ui.post {
+                    bkFocusBytes = b; bkBgBytes = b; bkFocusOri = ori; bkPending = null
+                    bkImportata = true; bkAncore.clear()
+                    bkHaveRes = false; bkGen++; bkStage = 2; bkPrepare()
+                }
+            } catch (t: Throwable) { ui.post { busy = false; toast("Foto non caricata: ${t.message}") } }
+        }.start()
     }
 
     /** Apre un progetto; dal ritocco, se ci sono modifiche non salvate, chiede conferma. */
@@ -2869,6 +2921,7 @@ class MainActivity : Activity() {
                 if (m == null || f == null || g == null) throw Exception("file incompleto")
                 ui.post {
                     bkFocusBytes = f; bkBgBytes = g; bkFocusOri = m.optInt("ori", 0); bkPending = m
+                    bkImportata = false
                     bkHaveRes = false; bkGen++; bkStage = 2; bkPrepare()
                 }
             } catch (e: Exception) { ui.post { busy = false; toast("Progetto non aperto: ${e.message}") } }
@@ -3562,6 +3615,11 @@ class MainActivity : Activity() {
         if (rc == 8) {                                           // Browse files: progetto scelto da una cartella qualsiasi
             val pu = d?.data
             if (res == RESULT_OK && pu != null) bkOpenProject { contentResolver.openInputStream(pu)!! }
+            return
+        }
+        if (rc == 9) {                                           // Carica foto
+            val pu = d?.data
+            if (res == RESULT_OK && pu != null) bkOpenPhoto(pu)
             return
         }
         if (rc != 7 || res != RESULT_OK) return
