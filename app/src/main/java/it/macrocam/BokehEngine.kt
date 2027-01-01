@@ -1269,7 +1269,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
             val pezzo = track(gc.submat(q))
             Core.setRNGSeed(0)                                       // stesso risultato a ogni ricalcolo
             Imgproc.grabCut(track(img.submat(q)), pezzo, Rect(), mat(), mat(), 5, Imgproc.GC_INIT_WITH_MASK)
-            val bit = mat(); Core.bitwise_and(gc, Scalar(1.0), bit)  // 0 = sfondo, 1 = soggetto
+            val bit = mat(); Core.bitwise_and(gc, track(Mat(h, w, CvType.CV_8U, Scalar(1.0))), bit)   // 0 = sfondo, 1 = soggetto
             val sfondo = mat(); Core.compare(bit, Scalar(0.0), sfondo, Core.CMP_EQ)
             Core.bitwise_and(sfondo, lazo, sfondo)
             sfondo.convertTo(zona, CvType.CV_32F, 1.0 / 255.0, 0.0)
