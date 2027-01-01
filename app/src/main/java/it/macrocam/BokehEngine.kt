@@ -64,6 +64,8 @@ private const val RING_GAIN = 1.0         // moltiplicatore globale della luce d
 private const val RING_HIGHLIGHT = 1.0   // quanto riespandere i nuclei saturi prima dell'attenuazione (1 = nessuna)
 private const val SNAP_TOL = 28.0        // pennello intelligente: distanza di colore (Lab, scala 8 bit) oltre la quale un pixel è "altro"
 private const val RING_BLOB_THR = 28.0   // rilevatore a macchie: quanto deve superare lo sfondo locale (scala 8 bit)
+private const val RING_MIN_CONTR = 25.0  // sotto questo stacco dal contorno la luce è troppo debole (o è un falso cerchio)
+private const val RING_MAX_R = 0.05      // raggio massimo di una luce, in frazione dell'altezza
 private const val RING_MAX = 300         // numero massimo di cerchi usati
 private const val RING_OVER = 0.0        // quota del disco che passa anche sopra il soggetto: 0 = tagliato dalla sagoma, 1 = sempre sovrapposto
 
@@ -485,6 +487,26 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         return res
     }
 
+    /** Quanto il disco è più chiaro della corona attorno (livelli di grigio 0..255). */
+    private fun contrasto(g: Mat, cx: Double, cy: Double, r: Double): Double {
+        var res = 0.0
+        scoped {
+            val h = (1.7 * r).toInt() + 2
+            val x0 = max(0, cx.toInt() - h); val y0 = max(0, cy.toInt() - h)
+            val x1 = minOf(g.cols(), cx.toInt() + h + 1); val y1 = minOf(g.rows(), cy.toInt() + h + 1)
+            if (x1 - x0 >= 4 && y1 - y0 >= 4) {
+                val p = track(g.submat(y0, y1, x0, x1))
+                val centro = Point(cx - x0, cy - y0)
+                val dentro = track(Mat.zeros(p.rows(), p.cols(), CvType.CV_8U))
+                Imgproc.circle(dentro, centro, (0.7 * r).roundToInt(), Scalar(255.0), -1)
+                val fuori = track(Mat.zeros(p.rows(), p.cols(), CvType.CV_8U))
+                Imgproc.circle(fuori, centro, (1.475 * r).roundToInt(), Scalar(255.0), max(1, (0.45 * r).roundToInt()))
+                res = Core.mean(p, dentro).`val`[0] - Core.mean(p, fuori).`val`[0]
+            }
+        }
+        return res
+    }
+
     private fun detectCircles(sens: Double): List<DoubleArray> {
         val res = ArrayList<DoubleArray>()
         scoped {
@@ -496,7 +518,12 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             val cc = mat()
             Imgproc.HoughCircles(g2, cc, Imgproc.HOUGH_GRADIENT, 1.0, max(5.0, sh * 0.02), 100.0, sens,
                 max(3, (sh * 0.01).toInt()), (sh * 0.12).toInt())
-            for (i in 0 until minOf(cc.cols(), RING_MAX)) { val v = cc.get(0, i); res.add(doubleArrayOf(v[0] / sc, v[1] / sc, v[2] / sc)) }
+            for (i in 0 until cc.cols()) {                 // si tengono solo le luci abbastanza forti e non enormi
+                if (res.size >= RING_MAX) break
+                val v = cc.get(0, i)
+                if (v[2] > sh * RING_MAX_R || contrasto(g2, v[0], v[1], v[2]) < RING_MIN_CONTR) continue
+                res.add(doubleArrayOf(v[0] / sc, v[1] / sc, v[2] / sc))
+            }
             // Macchie chiare quasi rotonde: prendono anche dischi minuscoli, ma danno falsi positivi: spento di norma.
             if (RING_USE_BLOBS) {
             val g32 = mat(); g2.convertTo(g32, CvType.CV_32F)
@@ -577,13 +604,13 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
         scoped {
             val bgr = mat(); Core.merge(accs, bgr); bgr.convertTo(bgr, CvType.CV_32F, 1.0 / 255.0, 0.0)
             srgbToLinear(bgr)
-            for (c in lista) {
+            for (c in lista) scoped<Unit> {
                 val cx = c[0]; val cy = c[1]; val r = c[2]; val R = c[3]; val k = R / r
                 val k0 = c[4]                                        // la luminosità non dipende dal cursore D
                 val hh = ceil(1.5 * r).toInt() + 3
                 val sx0 = max(0, cx.toInt() - hh); val sy0 = max(0, cy.toInt() - hh)
                 val sx1 = minOf(W, cx.toInt() + hh + 1); val sy1 = minOf(H, cy.toInt() + hh + 1)
-                if (sx1 - sx0 < 4 || sy1 - sy0 < 4) continue
+                if (sx1 - sx0 < 4 || sy1 - sy0 < 4) return@scoped
                 val crop = mat(); track(bg.submat(sy0, sy1, sx0, sx1)).convertTo(crop, CvType.CV_32FC3, 1.0 / 255.0)       // il disco viene dal secondo scatto
                 srgbToLinear(crop)
                 // sfondo da sottrarre: media + mezza deviazione standard sull'anello attorno alla luce
@@ -597,7 +624,7 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
                 val rx0 = max(x0, floor(cx - half).toInt()); val ry0 = max(y0, floor(cy - half).toInt())
                 val rx1 = minOf(x0 + bw, ceil(cx + half).toInt()); val ry1 = minOf(y0 + bh, ceil(cy + half).toInt())
                 val rw = rx1 - rx0; val rh = ry1 - ry0
-                if (rw < 2 || rh < 2) continue
+                if (rw < 2 || rh < 2) return@scoped
                 val tm = track(Mat(2, 3, CvType.CV_64F))
                 tm.put(0, 0, k, 0.0, k * (sx0 - cx) + cx - rx0, 0.0, k, k * (sy0 - cy) + cy - ry0)
                 val warped = mat()
@@ -652,14 +679,14 @@ private class Composer(private val fuoco: Mat, private val bg: Mat, private val 
             val src: List<Mat> = if (anelli && circles.isNotEmpty()) {
                 val cl = fsLow.map { val x = mat(); it.copyTo(x); x }
                 val ls = ws.toDouble() / W
-                for (cc in circles) {
+                for (cc in circles) scoped<Unit> {
                     val cx = cc[0] * ls; val cy = cc[1] * ls; val r = cc[2] * ls
                     // si puliscono solo le luci che stanno nello sfondo: sul soggetto un cerchio falso lascerebbe una macchia
-                    if (wbg0.get(cy.toInt().coerceIn(0, hs - 1), cx.toInt().coerceIn(0, ws - 1))[0] < 0.5) continue
+                    if (wbg0.get(cy.toInt().coerceIn(0, hs - 1), cx.toInt().coerceIn(0, ws - 1))[0] < 0.5) return@scoped
                     val mg = (r * 2.2 + 4).toInt()
                     val rx0 = max(0, cx.toInt() - mg); val ry0 = max(0, cy.toInt() - mg)
                     val rx1 = minOf(ws, cx.toInt() + mg + 1); val ry1 = minOf(hs, cy.toInt() + mg + 1)
-                    if (rx1 - rx0 < 4 || ry1 - ry0 < 4) continue
+                    if (rx1 - rx0 < 4 || ry1 - ry0 < 4) return@scoped
                     val rect = Rect(rx0, ry0, rx1 - rx0, ry1 - ry0)
                     val ring = track(Mat.zeros(rect.height, rect.width, CvType.CV_8U))
                     Imgproc.circle(ring, Point(cx - rx0, cy - ry0), (1.95 * r).roundToInt(), Scalar(255.0), max(1, (0.3 * r).roundToInt()))
