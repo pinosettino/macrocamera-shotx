@@ -1329,6 +1329,29 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return Pair(m, raggio)
     }
 
+    /**
+     * Pennello Sfuma [906, raggio, punti...]: tutto ciò che il dito tocca, nitido o no, prende la sfocatura
+     * dello sfondo che ha intorno. Se intorno non c'è sfondo, prende la sfocatura massima.
+     */
+    private fun sfuma(depth: Mat, st: FloatArray) {
+        if (st.size < 4) return
+        val w = depth.cols(); val h = depth.rows()
+        scoped {
+            val (pennello, raggio) = fasciaAlone(w, h, st); track(pennello)
+            val lato = 4.0 * raggio + 1.0
+            val anello = mat()
+            Imgproc.dilate(pennello, anello, track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato))))
+            Core.subtract(anello, pennello, anello)
+            val d = FloatArray(w * h); depth.get(0, 0, d)
+            val a = ByteArray(w * h); anello.get(0, 0, a)
+            val sfondo = d.indices.filter { a[it].toInt() != 0 && d[it] < 0.9f }.map { d[it] }.sorted()
+            val tono = if (sfondo.isEmpty()) 0.0 else sfondo[sfondo.size / 2].toDouble()
+            val zona = mat(); pennello.convertTo(zona, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            blur(zona, zona, raggio / 4.0)
+            mescola(depth, zona, tono)
+        }
+    }
+
     /** La sagoma dei corpi pieni (8 bit) secondo la mappa: nitidi e larghi; i fili non ci entrano. */
     private fun Scope.corpiPieni(depth: Mat): Mat {
         val t = mat(); Imgproc.threshold(depth, t, 0.9, 255.0, Imgproc.THRESH_BINARY)
@@ -1451,6 +1474,7 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         if (st[0].toInt() == 903) { copiaSfocatura(depth, st); return }
         if (st[0].toInt() == 904) { togliAlone(depth, st); return }
         if (st[0].toInt() == 905) { copiaContorno(depth, st); return }
+        if (st[0].toInt() == 906) { sfuma(depth, st); return }
     }
 
 

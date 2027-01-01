@@ -675,6 +675,7 @@ class MainActivity : Activity() {
     private lateinit var bkAloneBtn: TextView                 // toglie lo sconfinamento attorno ai fili = strumento 9
     private lateinit var bkFiliBtn: TextView                  // pennello Fili = strumento 7
     private lateinit var bkSliderB: BokehSlider        // sfocatura dello sfondo, sempre a portata nel ritocco
+    private lateinit var bkSfumaBtn: TextView                 // pennello Sfuma = strumento 10
     private var bkEraserMode = 0                      // 0 = nessuno strumento, 1 = meno (cancella), 2 = più (aggiunge una luce), 3 = livello di sfocatura
     private var bkZoom = 1f                           // ingrandimento dell'anteprima (1 = immagine intera)
     private var bkTx = 0f; private var bkTy = 0f      // posizione dell'immagine sullo schermo
@@ -1156,8 +1157,14 @@ class MainActivity : Activity() {
                 if (bkEraserMode == 9) { if (bkOpen == 0) bkTogglePreview(1); toast("Tocca o striscia lungo il filo con l'alone") }
             }
         }
+        bkSfumaBtn = edBtn("Sfuma").apply {
+            setOnClickListener {
+                bkSetEraser(10)
+                if (bkEraserMode == 10) { if (bkOpen == 0) bkTogglePreview(1); toast("Striscia sulle zone da sfocare") }
+            }
+        }
         bkFiliBtn = edBtn("Fili").apply { setOnClickListener { bkSetEraser(7) } }
-        for (riga in listOf<List<TextView>>(listOf(bkFiliBtn, bkCopiaBtn, bkAloneBtn, undoBtn, redoBtn))) {
+        for (riga in listOf<List<TextView>>(listOf(bkFiliBtn, bkCopiaBtn, bkAloneBtn, bkSfumaBtn, undoBtn, redoBtn))) {
             val row = LinearLayout(this)
             riga.forEach { b ->
                 b.setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -2574,6 +2581,7 @@ class MainActivity : Activity() {
             look(bkFiliBtn, bkEraserMode == 7, 0xE62E7D32.toInt())
             look(bkCopiaBtn, bkEraserMode == 8, 0xE61565C0.toInt())
             look(bkAloneBtn, bkEraserMode == 9, 0xE66A1B9A.toInt())
+            look(bkSfumaBtn, bkEraserMode == 10, 0xE600838F.toInt())
         bkPeekBtn.visibility = if (on) View.VISIBLE else View.GONE
         if (::bkSliderR.isInitialized) {            // con le luci: R, I, D al posto di B e C
             val luci = on && bkRings && bkEraserMode == 0
@@ -2977,6 +2985,7 @@ class MainActivity : Activity() {
             cur = ArrayList()
             if (bkEraserMode == 7) { cur.add(900f); cur.add(bkFracFromDp(14f)) }   // fascia entro cui si cerca il filo
             else if (bkEraserMode == 9) { cur.add(904f); cur.add(bkFracFromDp(14f)) }   // fascia da ripulire
+            else if (bkEraserMode == 10) { cur.add(906f); cur.add(bkFracFromDp(14f)) }   // pennello Sfuma
             else return
             bkCur = cur
         }
@@ -2992,7 +3001,7 @@ class MainActivity : Activity() {
         bkCur = null
         bkLast = null
         bkPeekLook()
-        if (bkStale || c[0] == 900f || c[0] == 904f) { bkStale = false; bkRequestPreview() }
+        if (bkStale || c[0] == 900f || c[0] == 904f || c[0] == 906f) { bkStale = false; bkRequestPreview() }
     }
 
     /** Disegna il segmento direttamente a video: nessun calcolo del motore. */
@@ -3077,19 +3086,19 @@ class MainActivity : Activity() {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 bkMulti = true
                 bkLazoVia()                                              // due dita: il contorno si annulla
-                if ((bkEraserMode == 7 || bkEraserMode == 9) && bkCur != null) { bkCur = null; bkLast = null; bkRequestPreview() }     // due dita: il giro si annulla
+                if ((bkEraserMode == 7 || bkEraserMode >= 9) && bkCur != null) { bkCur = null; bkLast = null; bkCompose(null); bkView.invalidate(); bkRequestPreview() }     // due dita: il giro si annulla e la traccia gialla si cancella
                 bkStrokeEnd()                                        // se c'era un tratto in corso, lo chiude
                 val c = bkFocus(e); bkLastX = c[0]; bkLastY = c[1]
             }
             MotionEvent.ACTION_MOVE -> {
                 if (e.pointerCount >= 2) {
                     val c = bkFocus(e); bkPanBy(c[0] - bkLastX, c[1] - bkLastY); bkLastX = c[0]; bkLastY = c[1]
-                } else if (bkMulti && bkEraserMode != 7) {                                // dopo un pizzico, il dito rimasto sposta l'immagine
-                    bkPanBy(e.x - bkLastX, e.y - bkLastY); bkLastX = e.x; bkLastY = e.y
+                } else if (bkMulti) {                                                     // dopo un pizzico il dito rimasto non disegna mai
+                    if (bkEraserMode != 7) { bkPanBy(e.x - bkLastX, e.y - bkLastY); bkLastX = e.x; bkLastY = e.y }
                 } else if (bkEraserMode == 8) {                                            // Copia: trascinando si sposta, non si scrive
                     if (Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(6)) bkMoved = true
                     if (bkMoved) bkLazoPunto(e.x, e.y)                  // un dito traccia il contorno, due spostano
-                } else if (bkEraserMode != 0 && (bkOpen == 0 || bkEraserMode == 9)) {   // Alone si usa sull'anteprima
+                } else if (bkEraserMode != 0 && (bkOpen == 0 || bkEraserMode >= 9)) {   // Alone e Sfuma si usano sull'anteprima
                     if (!bkMoved && Math.hypot((e.x - bkDownX).toDouble(), (e.y - bkDownY).toDouble()) > dpf(3)) {
                         bkMoved = true; bkStrokeAdd(bkDownX, bkDownY)
                     }
@@ -3105,7 +3114,7 @@ class MainActivity : Activity() {
             MotionEvent.ACTION_UP -> {
                 if (!bkMulti && bkMoved && bkEraserMode == 8) bkLazoFine()
                 else if (!bkMulti && !bkMoved && bkEraserMode == 8) bkCopiaTocco(e.x, e.y)
-                else if (!bkMulti && bkEraserMode != 0 && bkEraserMode != 8 && (bkOpen == 0 || bkEraserMode == 9)) {
+                else if (!bkMulti && bkEraserMode != 0 && bkEraserMode != 8 && (bkOpen == 0 || bkEraserMode >= 9)) {
                     if (!bkMoved) bkStrokeAdd(bkDownX, bkDownY)      // tocco senza trascinare: un colpetto
                     bkStrokeEnd()
                 }
