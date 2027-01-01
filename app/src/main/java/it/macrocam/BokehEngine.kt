@@ -1231,11 +1231,50 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         return zona
     }
 
-    /** Il bordo lo decide la mano: nessun riempimento automatico, dentro il contorno si copia la sfocatura di origine. */
+    /**
+     * Il contorno a mano è solo un'indicazione: se tocca un corpo pieno, il confine col soggetto lo trova GrabCut
+     * guardando i colori, e la sfocatura di origine si copia solo sullo sfondo racchiuso. Lontano dai corpi
+     * il contorno vale alla lettera.
+     */
     private fun copiaContorno(depth: Mat, st: FloatArray) {
-        val zona = zonaContorno(depth.cols(), depth.rows(), st) ?: return
+        val w = depth.cols(); val h = depth.rows()
+        val zona = zonaContorno(w, h, st) ?: return
+        val img = imgWork
+        if (img != null && img.cols() == w && img.rows() == h) limitaAlloSfondo(img, depth, zona)
         mescola(depth, zona, campione(depth, st))
         zona.release()
+    }
+
+    /** Toglie dalla zona (0..1) i pixel che appartengono al soggetto. */
+    private fun limitaAlloSfondo(img: Mat, depth: Mat, zona: Mat) {
+        val w = depth.cols(); val h = depth.rows()
+        scoped {
+            fun disco(lato: Double) = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato)))
+            val lazo = mat(); zona.convertTo(lazo, CvType.CV_8U, 255.0, 0.0)
+            Imgproc.threshold(lazo, lazo, 127.0, 255.0, Imgproc.THRESH_BINARY)
+            val corpi = corpiPieni(depth)
+            val comune = mat(); Core.bitwise_and(corpi, lazo, comune)
+            if (Core.countNonZero(comune) == 0) return@scoped        // nessun soggetto sotto il cerchio
+            // sicuro soggetto: solo l'interno profondo, così i residui attaccati al bordo restano in discussione
+            val nucleo = mat(); Imgproc.erode(corpi, nucleo, disco(45.0))
+            val largo = mat(); Imgproc.dilate(corpi, largo, disco(9.0))
+            val r = Imgproc.boundingRect(lazo)
+            val x0 = max(0, r.x - 60); val y0 = max(0, r.y - 60)
+            val q = Rect(x0, y0, minOf(w, r.x + r.width + 60) - x0, minOf(h, r.y + r.height + 60) - y0)
+            if (Core.countNonZero(track(nucleo.submat(q))) < 50) return@scoped   // soggetto troppo sottile
+            val gc = track(Mat(h, w, CvType.CV_8U, Scalar(Imgproc.GC_BGD.toDouble())))
+            gc.setTo(Scalar(Imgproc.GC_PR_FGD.toDouble()), largo)
+            gc.setTo(Scalar(Imgproc.GC_PR_BGD.toDouble()), lazo)
+            gc.setTo(Scalar(Imgproc.GC_FGD.toDouble()), nucleo)
+            val pezzo = track(gc.submat(q))
+            Core.setRNGSeed(0)                                       // stesso risultato a ogni ricalcolo
+            Imgproc.grabCut(track(img.submat(q)), pezzo, Rect(), mat(), mat(), 5, Imgproc.GC_INIT_WITH_MASK)
+            val bit = mat(); Core.bitwise_and(gc, Scalar(1.0), bit)  // 0 = sfondo, 1 = soggetto
+            val sfondo = mat(); Core.compare(bit, Scalar(0.0), sfondo, Core.CMP_EQ)
+            Core.bitwise_and(sfondo, lazo, sfondo)
+            sfondo.convertTo(zona, CvType.CV_32F, 1.0 / 255.0, 0.0)
+            blur(zona, zona, 0.8)
+        }
     }
 
     /** Contagocce: la zona toccata prende la sfocatura del punto di origine. */
