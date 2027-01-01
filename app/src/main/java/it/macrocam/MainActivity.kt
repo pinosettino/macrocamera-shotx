@@ -644,7 +644,6 @@ class MainActivity : Activity() {
     /** 0 spento · 1 primo scatto · 2 secondo scatto (fuoco minimo) · 3 elaborazione · 4 regolazione T/B · 5 salvataggio */
     @Volatile private var bkStage = 0                 // 6 = raccolta dei riquadri dopo i due scatti
     private val bkAncore = ArrayList<Float>()         // [u, v, diottrie, mezzo lato] per riquadro; il primo è il soggetto
-    private var bkInviaBtn: TextView? = null
     private lateinit var bkBottomRow: LinearLayout     // riga in basso: messaggio di stato e pulsante Invia
     @Volatile private var bkGen = 0              // cambia a ogni uscita: scarta i risultati arrivati in ritardo
     @Volatile private var bkForceD = 0f          // se > 0, la lente va a questa distanza (diottrie) invece che sul cursore
@@ -1019,7 +1018,7 @@ class MainActivity : Activity() {
         var dy0 = 0f
         var lastStageTap = 0L
         stage.setOnTouchListener { _, e ->
-            if (bkStage != 0 && bkStage != 6) return@setOnTouchListener true
+            if (bkStage != 0) return@setOnTouchListener true
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downZoomed = zoomed
@@ -1047,7 +1046,7 @@ class MainActivity : Activity() {
         ex.f = 0.5f
         ex.snap = 0.045f
         sl.onChange = { f -> onFocus(f) }
-        sl.onTap = { if (bkStage == 0 || bkStage == 6) onShutter() }        // durante il ritocco un tocco sul cursore non salva
+        sl.onTap = { if (bkStage == 0) onShutter() }        // durante il ritocco un tocco sul cursore non salva
         sl.onDot = { toggleBig() }
         ex.onChange = { f -> onExp(f) }
         ex.onTap = { toggleExLock() }
@@ -1455,7 +1454,7 @@ class MainActivity : Activity() {
     private var offY = 0f
 
     private fun windowHit(e: MotionEvent): Boolean {
-        if ((bkStage != 0 && bkStage != 6) || zoomed || !macroOn || !::tv.isInitialized || tv.width <= 0 || tv.height <= 0) return false
+        if (bkStage != 0 || zoomed || !macroOn || !::tv.isInitialized || tv.width <= 0 || tv.height <= 0) return false
         val cx = tv.left + P.x * tv.width
         val cy = tv.top + P.y * tv.height
         val hw = tv.width / zoomF / 2f + dpf(14)
@@ -2311,40 +2310,15 @@ class MainActivity : Activity() {
     /** Dopo i due scatti: ogni pressione dello scatto registra un altro riquadro con la sua distanza; Invia conclude. */
     private fun bkRaccogli() {
         if (bkStage != 2) return
-        bkStage = 6
         bkForceD = 0f
         endFlash(); restoreZoom()
         busy = false
         update()                                             // la lente torna al cursore del fuoco
-        val b = bkInviaBtn ?: TextView(this).apply {
-            textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            setPadding(dp(16), 0, dp(16), 0)
-            background = GradientDrawable().apply { cornerRadius = dpf(17); setColor(0xF02E7D32.toInt()) }
-            setOnClickListener { bkInvia() }
-            bkBottomRow.addView(this, LinearLayout.LayoutParams(WC, dp(34)).apply { marginStart = dp(4); marginEnd = dp(4) })
-            bkInviaBtn = this
-        }
-        b.text = "Invia (1)"; b.visibility = View.VISIBLE; bkBottomRow.bringToFront()
-        bkRefreshIcons()
-        toast("Metti il riquadro su altri oggetti, metti a fuoco e premi lo scatto. Poi Invia.")
-    }
-
-    private fun bkInvia() {
-        if (bkStage != 6) return
-        bkInviaBtn?.visibility = View.GONE
-        bkStage = 2
         bkAutoSaveShot()
         bkRefreshIcons()
     }
 
     private fun onShutter() {
-        if (bkStage == 6) {                                  // non si scatta: si registra il riquadro
-            bkAggiungiAncora()
-            val n = bkAncore.size / 4
-            bkInviaBtn?.text = "Invia ($n)"
-            toast("Riquadro $n: " + (if (focusD > 0f) "${Math.round(100f / focusD)} cm" else "lontano"))
-            return
-        }
         when (bkStage) {
             0 -> shoot()
             4 -> bkAskSave()
@@ -2365,7 +2339,6 @@ class MainActivity : Activity() {
     /** Icona in basso a destra: attiva/disattiva il filtro, oppure (ESC) chiede di uscire dalla regolazione. */
     private fun onBokehBtn() {
         when {
-            bkStage == 6 -> bkInvia()
             bkStage == 3 || bkStage == 4 -> bkAskExit()
             bkStage != 0 -> {}
             !bkEngineOk -> toast("Filtro bokeh non disponibile: OpenCV non si è avviato")
@@ -2400,7 +2373,7 @@ class MainActivity : Activity() {
                 bokehOn && avail -> bkClic
                 else -> null
             }
-            shutterV.alpha = if (bkStage == 0 || bkStage == 4 || bkStage == 6) 1f else 0.5f
+            shutterV.alpha = if (bkStage == 0 || bkStage == 4) 1f else 0.5f
         }
     }
 
@@ -3391,7 +3364,6 @@ class MainActivity : Activity() {
     private fun bkOnPause() {
         if (bkStage == 0) return
         bkDlg?.dismiss()
-        if (bkStage == 6) { bkInvia(); return }
         if (bkStage == 5) return                      // il salvataggio finisce da solo
         if (bkStage == 3 || bkStage == 4) {           // il lavoro resta aperto; la foto a fuoco va comunque in salvo
             val f = bkFocusBytes
@@ -3421,7 +3393,6 @@ class MainActivity : Activity() {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
-            bkStage == 6 -> bkInvia()
             bkStage == 3 || bkStage == 4 -> bkAskExit()
             bkStage != 0 -> {}
             else -> super.onBackPressed()
