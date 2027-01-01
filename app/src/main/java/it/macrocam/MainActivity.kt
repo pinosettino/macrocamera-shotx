@@ -823,6 +823,26 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.BLACK
         buildUi()
         askPerms()
+        if (b == null) bkRiceviCondivisa(intent)
+    }
+
+    override fun onNewIntent(i: Intent) {
+        super.onNewIntent(i)
+        if (!showingCrash) bkRiceviCondivisa(i)
+    }
+
+    /** Foto arrivata dal menu Condividi di Android: stessa strada di "Carica foto". */
+    @Suppress("DEPRECATION")
+    private fun bkRiceviCondivisa(i: Intent?) {
+        if (i?.action != Intent.ACTION_SEND || i.type?.startsWith("image/") != true) return
+        if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return     // riaperta dalle app recenti: non si ricarica
+        val u = i.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM) ?: return
+        i.action = null                                                            // si usa una volta sola
+        when {
+            !bkEngineOk -> toast("Filtro bokeh non disponibile: OpenCV non si è avviato")
+            (bkStage != 0 && bkStage != 4) || (bkStage == 0 && busy) -> toast("Prima termina l'operazione in corso")
+            else -> bkOpenPhoto(u)
+        }
     }
 
     override fun onResume() {
@@ -3305,7 +3325,7 @@ class MainActivity : Activity() {
         bkReset()
         endFlash()
         restoreZoom()
-        if (f != null && !kept) Thread { finishSave(f, ori) }.start() else busy = false
+        if (f != null && !kept && !bkImportata) Thread { finishSave(f, ori) }.start() else busy = false
     }
 
     private fun bkAskExit() {
@@ -3332,7 +3352,7 @@ class MainActivity : Activity() {
         if (bkStage == 5) return                      // il salvataggio finisce da solo
         if (bkStage == 3 || bkStage == 4) {           // il lavoro resta aperto; la foto a fuoco va comunque in salvo
             val f = bkFocusBytes
-            if (f != null && bkFocusUri == null) bkFocusUri = try { saveJpeg(f) } catch (e: Exception) { null }
+            if (f != null && bkFocusUri == null && !bkImportata) bkFocusUri = try { saveJpeg(f) } catch (e: Exception) { null }
             return
         }
         if (bkFocusBytes != null) bkExitSaveFocus() else { bkReset(); busy = false }
