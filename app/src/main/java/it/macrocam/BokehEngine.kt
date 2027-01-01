@@ -1240,9 +1240,37 @@ class BokehJob(private val focusJpeg: ByteArray, private val bgJpeg: ByteArray) 
         val w = depth.cols(); val h = depth.rows()
         val zona = zonaContorno(w, h, st) ?: return
         val img = imgWork
-        if (img != null && img.cols() == w && img.rows() == h) limitaAlloSfondo(img, depth, zona)
+        if (img != null && img.cols() == w && img.rows() == h) {
+            limitaAlloSfondo(img, depth, zona)
+            proteggiFili(img, depth, zona)
+        }
         mescola(depth, zona, campione(depth, st))
         zona.release()
+    }
+
+    /**
+     * Toglie dalla zona i fili nitidi e lunghi (almeno 40 px), così il cerchio di Copia non li cancella.
+     * Accanto ai corpi pieni non si protegge nulla: lì le linee lunghe sono di solito sbavature del bordo.
+     */
+    private fun proteggiFili(img: Mat, depth: Mat, zona: Mat) {
+        preparaBarriere(img)
+        val nu = nuclei ?: return
+        if (nu.cols() != depth.cols() || nu.rows() != depth.rows()) return
+        scoped {
+            fun disco(lato: Double) = track(Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(lato, lato)))
+            val linee = mat(); Imgproc.dilate(nu, linee, disco(3.0))
+            val vicino = mat(); Imgproc.dilate(corpiPieni(depth), vicino, disco(15.0))
+            linee.setTo(Scalar(0.0), vicino)
+            val etichette = mat(); val dati = mat()
+            val n = Imgproc.connectedComponentsWithStats(linee, etichette, dati, mat())
+            val lungo = BooleanArray(n) {
+                it > 0 && max(dati.get(it, Imgproc.CC_STAT_WIDTH)[0], dati.get(it, Imgproc.CC_STAT_HEIGHT)[0]) >= 40.0
+            }
+            val id = IntArray(etichette.rows() * etichette.cols()); etichette.get(0, 0, id)
+            val punti = ByteArray(id.size) { if (lungo[id[it]]) -1 else 0 }
+            val fili = track(Mat(depth.rows(), depth.cols(), CvType.CV_8U)); fili.put(0, 0, punti)
+            zona.setTo(Scalar(0.0), fili)
+        }
     }
 
     /** Toglie dalla zona (0..1) i pixel che appartengono al soggetto. */
