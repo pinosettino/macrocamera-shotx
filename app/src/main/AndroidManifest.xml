@@ -41,5 +41,10 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+        <provider
+            android:name=".FotoProvider"
+            android:authorities="${applicationId}.foto"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
