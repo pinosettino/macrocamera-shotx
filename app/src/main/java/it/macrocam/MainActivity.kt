@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 88 · riquadri con distanza"
+private const val BUILD_TAG = "build 89 · editor foto"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -1246,6 +1246,12 @@ class MainActivity : Activity() {
             setOnClickListener { lastUri?.let { u -> openPhoto(u) }; promptV.visibility = View.GONE }
         })
         promptV.addView(TextView(this).apply {
+            text = "Modifica"; setTextColor(GREEN); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            setOnClickListener { lastUri?.let { u -> apriEditor(u) }; promptV.visibility = View.GONE }
+        })
+        promptV.addView(TextView(this).apply {
             text = "✕"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
             setOnClickListener { promptV.visibility = View.GONE }
         }, LinearLayout.LayoutParams(dp(40), dp(40)))
@@ -1278,6 +1284,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(Color.WHITE) }
             setPadding(dp(2), dp(2), dp(2), dp(2))
             setOnClickListener { lastUri?.let { u -> openPhoto(u) } }
+            setOnLongClickListener { lastUri?.let { u -> apriEditor(u) }; true }
             setOnLongClickListener { bkProjectOpenWindow() }
         }
         frame.addView(thumbV, FrameLayout.LayoutParams(MP, MP))
@@ -2247,6 +2254,8 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    private fun apriEditor(u: Uri) = EditorFoto(this, u) { b, n -> saveJpeg(b, n) }.mostra()
 
     private fun makeThumb(b: ByteArray, deg: Int): Bitmap? = try {
         val o = BitmapFactory.Options().apply { inSampleSize = 16 }
@@ -3697,4 +3706,231 @@ class FotoProvider : android.content.ContentProvider() {
     override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
     override fun delete(uri: android.net.Uri, selection: String?, args: Array<out String>?) = 0
     override fun update(uri: android.net.Uri, values: android.content.ContentValues?, selection: String?, args: Array<out String>?) = 0
+}
+
+// =====================================================================
+// Editor foto (schermata a tutto schermo sopra la fotocamera)
+// =====================================================================
+
+/** Scala a tacche con selettore a rettangolo stretto. Il selettore segue il dito, il valore è intero. */
+class Scala(c: Context, private val cambiato: (Int) -> Unit) : View(c) {
+    private val d = c.resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var pos = 0f
+    var minimo = -100
+        private set
+
+    fun imposta(v: Int, min: Int) { minimo = min; pos = v.toFloat(); invalidate() }
+
+    override fun onDraw(cv: Canvas) {
+        val a = 24 * d
+        val w = width - 2 * a
+        p.color = 0xFF777777.toInt(); p.strokeWidth = d
+        for (i in 0..50) { val x = a + w * i / 50f; cv.drawLine(x, height * 0.35f, x, height * 0.65f, p) }
+        val x = a + w * (pos - minimo) / (100 - minimo)
+        p.color = Color.WHITE
+        cv.drawRoundRect(x - 4 * d, height * 0.15f, x + 4 * d, height * 0.85f, 2 * d, 2 * d, p)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
+            parent.requestDisallowInterceptTouchEvent(true)
+            val a = 24 * d
+            pos = (minimo + (e.x - a) / (width - 2 * a) * (100 - minimo)).coerceIn(minimo.toFloat(), 100f)
+            invalidate()
+            cambiato(pos.roundToInt())
+        }
+        return true
+    }
+}
+
+class EditorFoto(private val act: Activity, private val foto: Uri, private val salva: (ByteArray, String) -> Uri?) {
+    private val nomi = arrayOf("Luminosità", "Contrasto", "Luce", "Ombra", "Saturazione", "Temperatura", "Nitidezza",
+        "Rosso", "Arancione", "Giallo", "Verde", "Blu", "Viola")
+    private val NITIDEZZA = 6
+    private val PRIMO_COLORE = 7
+    // centro, ampiezza piena, fine sfumatura (gradi di tonalità)
+    private val colori = arrayOf(floatArrayOf(0f, 10f, 25f), floatArrayOf(30f, 10f, 25f), floatArrayOf(58f, 12f, 30f),
+        floatArrayOf(120f, 45f, 75f), floatArrayOf(220f, 30f, 60f), floatArrayOf(280f, 25f, 50f))
+    private val v = IntArray(13)
+    private var scelto = 0
+    private var ultimoTocco = 0L
+    private val exec = Executors.newSingleThreadExecutor()
+    @Volatile private var giro = 0
+    private var piena: Bitmap? = null
+    private var ridotta: Bitmap? = null
+    private var risultato: Bitmap? = null
+
+    private val d = act.resources.displayMetrics.density
+    private fun dp(x: Int) = (x * d).roundToInt()
+    private val dlg = android.app.Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+    private val immagine = ImageView(act)
+    private val riga = LinearLayout(act)
+    private val valore = TextView(act)
+    private val scala = Scala(act) { n -> if (n != v[scelto]) { v[scelto] = n; segna(); aggiorna() } }
+
+    private fun avviso(t: String) = android.widget.Toast.makeText(act, t, android.widget.Toast.LENGTH_SHORT).show()
+    private fun testo(t: String, f: () -> Unit) = TextView(act).apply {
+        text = t; setTextColor(Color.WHITE); textSize = 14f
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        setOnClickListener { f() }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    fun mostra() {
+        val root = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); fitsSystemWindows = true }
+        val alto = LinearLayout(act)
+        alto.addView(testo("Chiudi") { dlg.dismiss() })
+        alto.addView(View(act), LinearLayout.LayoutParams(0, 1, 1f))
+        alto.addView(testo("Azzera tutto") { v.fill(0); scegli(scelto); aggiorna() })
+        alto.addView(testo("Salva copia") { salvaCopia() })
+        root.addView(alto)
+        immagine.setOnTouchListener { _, e ->               // tenendo premuto si vede l'originale
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> immagine.setImageBitmap(ridotta)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> immagine.setImageBitmap(risultato ?: ridotta)
+            }
+            true
+        }
+        root.addView(immagine, LinearLayout.LayoutParams(MP, 0, 1f))
+        nomi.forEachIndexed { i, n ->
+            riga.addView(testo(n) {
+                val ora = System.currentTimeMillis()
+                if (i == scelto && ora - ultimoTocco < 350) { v[i] = 0; aggiorna() }   // doppio tocco: azzera
+                ultimoTocco = ora
+                scegli(i)
+            })
+        }
+        root.addView(android.widget.HorizontalScrollView(act).apply { isHorizontalScrollBarEnabled = false; addView(riga) })
+        valore.setTextColor(Color.WHITE); valore.gravity = Gravity.CENTER
+        root.addView(valore)
+        root.addView(scala, LinearLayout.LayoutParams(MP, dp(56)))
+        dlg.setContentView(root)
+        dlg.setOnDismissListener { giro++; exec.shutdown() }
+        scegli(0)
+        dlg.show()
+        carica()
+    }
+
+    private fun scegli(i: Int) {
+        scelto = i
+        scala.imposta(v[i], if (i == NITIDEZZA) 0 else -100)
+        segna()
+    }
+
+    private fun segna() {
+        valore.text = (if (v[scelto] > 0) "+" else "") + v[scelto]
+        for (i in nomi.indices) (riga.getChildAt(i) as? TextView)?.apply {
+            text = if (v[i] != 0) nomi[i] + " •" else nomi[i]
+            setTextColor(if (i == scelto) 0xFF8AB4F8.toInt() else 0xFF999999.toInt())
+        }
+    }
+
+    private fun carica() = exec.execute {
+        try {
+            val b = act.contentResolver.openInputStream(foto)!!.use { it.readBytes() }
+            val tmp = File(act.cacheDir, "editor.jpg").apply { writeBytes(b) }
+            val gradi = when (android.media.ExifInterface(tmp.path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                3 -> 180f; 6 -> 90f; 8 -> 270f; else -> 0f
+            }
+            tmp.delete()
+            val lim = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(b, 0, b.size, lim)
+            val o = BitmapFactory.Options().apply { inSampleSize = if (lim.outWidth.toLong() * lim.outHeight > 16_000_000L) 2 else 1 }
+            var bm = BitmapFactory.decodeByteArray(b, 0, b.size, o)!!
+            if (gradi != 0f) bm = Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, Matrix().apply { postRotate(gradi) }, true)
+            val s = min(1f, 1200f / max(bm.width, bm.height))
+            val piccola = Bitmap.createScaledBitmap(bm, (bm.width * s).roundToInt(), (bm.height * s).roundToInt(), true)
+            act.runOnUiThread { piena = bm; ridotta = piccola; immagine.setImageBitmap(piccola); aggiorna() }
+        } catch (t: Throwable) {
+            act.runOnUiThread { avviso("Foto non caricata"); dlg.dismiss() }
+        }
+    }
+
+    private fun aggiorna() {
+        val src = ridotta ?: return
+        if (exec.isShutdown) return
+        val mio = ++giro
+        val val0 = v.clone()
+        exec.execute {
+            if (mio != giro) return@execute              // c'è già una richiesta più recente
+            val out = elabora(src, val0)
+            act.runOnUiThread { risultato = out; immagine.setImageBitmap(out) }
+        }
+    }
+
+    private fun salvaCopia() {
+        val src = piena ?: return
+        val val0 = v.clone()
+        avviso("Salvataggio…")
+        exec.execute {
+            val ok = try {
+                val out = java.io.ByteArrayOutputStream()
+                elabora(src, val0).compress(Bitmap.CompressFormat.JPEG, 95, out)
+                val ora = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                salva(out.toByteArray(), "MACRO_${ora}_mod.jpg") != null
+            } catch (t: Throwable) { false }
+            act.runOnUiThread { avviso(if (ok) "Copia salvata" else "Salvataggio non riuscito") }
+        }
+    }
+
+    private fun smooth(a: Float, b: Float, x: Float): Float {
+        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
+        return t * t * (3 - 2 * t)
+    }
+    private fun lum(r: Float, g: Float, b: Float) = 0.2126f * r + 0.7152f * g + 0.0722f * b
+    private fun lum(c: Int) = lum(Color.red(c).toFloat(), Color.green(c).toFloat(), Color.blue(c).toFloat())
+
+    private fun elabora(src: Bitmap, val0: IntArray): Bitmap {
+        val w = src.width
+        val h = src.height
+        val inp = IntArray(w * h).also { src.getPixels(it, 0, w, 0, 0, w, h) }
+        val out = IntArray(w * h)
+        val p = FloatArray(13) { val0[it] / 100f }
+        val gamma = 2f.pow(-p[0])
+        val con = 1f + p[1] * 0.6f
+        val curva = FloatArray(256) { (((it / 255f).pow(gamma) - 0.5f) * con * 255f + 127.5f).coerceIn(0f, 255f) }
+        val raggio = max(1, max(w, h) / 1600)
+        val q = FloatArray(3)
+        for (i in inp.indices) {
+            val c = inp[i]
+            q[0] = curva[Color.red(c)]; q[1] = curva[Color.green(c)]; q[2] = curva[Color.blue(c)]
+            val y0 = lum(q[0], q[1], q[2]) / 255f
+            var delta = p[2] * 60 * smooth(0.35f, 0.9f, y0) + p[3] * 60 * (1 - smooth(0.1f, 0.65f, y0))
+            if (p[NITIDEZZA] > 0f) {                      // differenza dalla media dei vicini
+                val x = i % w
+                val r = i / w
+                val media = (lum(inp[r * w + max(0, x - raggio)]) + lum(inp[r * w + min(w - 1, x + raggio)]) +
+                    lum(inp[max(0, r - raggio) * w + x]) + lum(inp[min(h - 1, r + raggio) * w + x])) / 4
+                delta += (lum(c) - media) * p[NITIDEZZA] * 1.5f
+            }
+            for (j in 0..2) q[j] = (q[j] + delta).coerceIn(0f, 255f)
+            q[0] = (q[0] + p[5] * 30).coerceIn(0f, 255f)
+            q[2] = (q[2] - p[5] * 30).coerceIn(0f, 255f)
+            val y = lum(q[0], q[1], q[2])
+            for (j in 0..2) q[j] = (y + (q[j] - y) * (1 + p[4])).coerceIn(0f, 255f)
+
+            // colori singoli: il canale massimo resta fermo, si spostano gli altri due
+            for (n in colori.indices) {
+                val quanto = p[PRIMO_COLORE + n]
+                if (quanto == 0f) continue
+                val r = q[0]
+                val g = q[1]
+                val b = q[2]
+                val alto = max(r, max(g, b))
+                val croma = alto - min(r, min(g, b))
+                if (croma < 1f) break
+                var t = if (alto == r) (g - b) / croma else if (alto == g) (b - r) / croma + 2 else (r - g) / croma + 4
+                t = (t * 60 + 360) % 360
+                val (centro, pieno, fine) = colori[n]
+                val dist = abs((t - centro + 540) % 360 - 180)
+                val peso = (1 - smooth(pieno, fine, dist)) * smooth(10f, 50f, croma)
+                val k = min(1 + quanto * peso, alto / croma)
+                for (j in 0..2) q[j] = alto - (alto - q[j]) * k
+            }
+            out[i] = Color.rgb(q[0].roundToInt(), q[1].roundToInt(), q[2].roundToInt())
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
 }
