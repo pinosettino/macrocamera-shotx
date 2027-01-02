@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 91 · condividi: bokeh o editor"
+private const val BUILD_TAG = "build 92 · ghiera a onda"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -3721,34 +3721,58 @@ class FotoProvider : android.content.ContentProvider() {
 // Editor foto (schermata a tutto schermo sopra la fotocamera)
 // =====================================================================
 
-/** Scala a tacche con selettore a rettangolo stretto. Il selettore segue il dito, il valore è intero. */
+/** Ghiera a trattini: conta solo lo spostamento del dito. Sotto il dito i trattini si alzano a onda. */
 class Scala(c: Context, private val cambiato: (Int) -> Unit) : View(c) {
     private val d = c.resources.displayMetrics.density
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1.5f * d; strokeCap = Paint.Cap.ROUND }
     private var pos = 0f
-    var minimo = -100
-        private set
+    private var minimo = -100
+    private var ultimaX = 0f
+    private var dito = 0f
+    private var onda = 0f                                   // 0 = piatta, 1 = onda piena
+    private var anim: android.animation.ValueAnimator? = null
 
     fun imposta(v: Int, min: Int) { minimo = min; pos = v.toFloat(); invalidate() }
 
+    private fun muoviOnda(fine: Float) {
+        anim?.cancel()
+        anim = android.animation.ValueAnimator.ofFloat(onda, fine).apply {
+            duration = 160
+            addUpdateListener { onda = it.animatedValue as Float; invalidate() }
+            start()
+        }
+    }
+
     override fun onDraw(cv: Canvas) {
         val a = 24 * d
-        val w = width - 2 * a
-        p.color = 0xFF777777.toInt(); p.strokeWidth = d
-        for (i in 0..50) { val x = a + w * i / 50f; cv.drawLine(x, height * 0.35f, x, height * 0.65f, p) }
-        val x = a + w * (pos - minimo) / (100 - minimo)
-        p.color = Color.WHITE
-        cv.drawRoundRect(x - 4 * d, height * 0.15f, x + 4 * d, height * 0.85f, 2 * d, 2 * d, p)
+        val passo = (width - 2 * a) / 50f
+        val largo = 22 * d                                  // larghezza dell'onda
+        for (i in 0..50) {
+            val x = a + passo * i
+            val q = (x - dito) / largo
+            val su = onda * kotlin.math.exp(-q * q)
+            p.color = if (su > 0.5f) Color.WHITE else 0xFF777777.toInt()
+            val base = height * 0.75f
+            cv.drawLine(x, base, x, base - height * (0.22f + 0.45f * su), p)
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
-            parent.requestDisallowInterceptTouchEvent(true)
-            val a = 24 * d
-            pos = (minimo + (e.x - a) / (width - 2 * a) * (100 - minimo)).coerceIn(minimo.toFloat(), 100f)
-            invalidate()
-            cambiato(pos.roundToInt())
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent.requestDisallowInterceptTouchEvent(true)
+                ultimaX = e.x; dito = e.x
+                muoviOnda(1f)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // una passata su tutta la larghezza vale 100 punti
+                pos = (pos + (e.x - ultimaX) / width * 100f).coerceIn(minimo.toFloat(), 100f)
+                ultimaX = e.x; dito = e.x
+                invalidate()
+                cambiato(pos.roundToInt())
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> muoviOnda(0f)
         }
         return true
     }
