@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 89 · editor foto"
+private const val BUILD_TAG = "build 90 · galleria"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -1283,8 +1283,7 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this).apply {
             background = GradientDrawable().apply { cornerRadius = dpf(8); setColor(Color.WHITE) }
             setPadding(dp(2), dp(2), dp(2), dp(2))
-            setOnClickListener { lastUri?.let { u -> openPhoto(u) } }
-            setOnLongClickListener { lastUri?.let { u -> apriEditor(u) }; true }
+            setOnClickListener { apriGalleria() }
             setOnLongClickListener { bkProjectOpenWindow() }
         }
         frame.addView(thumbV, FrameLayout.LayoutParams(MP, MP))
@@ -2256,6 +2255,8 @@ class MainActivity : Activity() {
     }
 
     private fun apriEditor(u: Uri) = EditorFoto(this, u) { b, n -> saveJpeg(b, n) }.mostra()
+
+    private fun apriGalleria() = GalleriaFoto(this, prefs.getString("tree", null)) { u -> apriEditor(u) }.mostra()
 
     private fun makeThumb(b: ByteArray, deg: Int): Bitmap? = try {
         val o = BitmapFactory.Options().apply { inSampleSize = 16 }
@@ -3932,5 +3933,109 @@ class EditorFoto(private val act: Activity, private val foto: Uri, private val s
             out[i] = Color.rgb(q[0].roundToInt(), q[1].roundToInt(), q[2].roundToInt())
         }
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+}
+
+// =====================================================================
+// Galleria delle foto della cartella dell'app
+// =====================================================================
+class GalleriaFoto(private val act: Activity, private val cartella: String?, private val scelta: (Uri) -> Unit) {
+    private class Foto(val uri: Uri, val nome: String, val data: Long)
+
+    private val d = act.resources.displayMetrics.density
+    private fun dp(x: Int) = (x * d).roundToInt()
+    private val dlg = android.app.Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+    private val exec = Executors.newFixedThreadPool(3)
+    private val memoria = android.util.LruCache<String, Bitmap>(90)
+    private var foto = listOf<Foto>()
+    private var ultima = -1
+
+    fun mostra() {
+        val root = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); fitsSystemWindows = true }
+        val titolo = TextView(act).apply {
+            text = "Carico le foto…"; setTextColor(Color.WHITE); textSize = 16f
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setOnClickListener { dlg.dismiss() }
+        }
+        root.addView(titolo)
+        val griglia = android.widget.GridView(act).apply { numColumns = 3; horizontalSpacing = dp(2); verticalSpacing = dp(2) }
+        root.addView(griglia, LinearLayout.LayoutParams(MP, 0, 1f))
+        griglia.setOnItemClickListener { _, _, i, _ -> val u = foto[i].uri; dlg.dismiss(); scelta(u) }
+        dlg.setContentView(root)
+        dlg.setOnDismissListener { exec.shutdownNow() }
+        dlg.show()
+        exec.execute {
+            val elenco = try { leggi().sortedByDescending { it.data } } catch (e: Exception) { emptyList<Foto>() }
+            act.runOnUiThread {
+                foto = elenco
+                // l'ultima scattata: la più recente che non sia una copia modificata
+                ultima = elenco.indexOfFirst { !it.nome.endsWith("_mod.jpg") }
+                titolo.text = if (elenco.isEmpty()) "‹  Nessuna foto nella cartella" else "‹  Scegli una foto (${elenco.size})"
+                griglia.adapter = adattatore
+            }
+        }
+    }
+
+    private fun leggi(): List<Foto> {
+        val out = ArrayList<Foto>()
+        if (cartella != null) {                                  // cartella scelta nelle impostazioni
+            val t = Uri.parse(cartella)
+            val figli = DocumentsContract.buildChildDocumentsUriUsingTree(t, DocumentsContract.getTreeDocumentId(t))
+            act.contentResolver.query(figli, arrayOf("document_id", "_display_name", "mime_type", "last_modified"), null, null, null)?.use { c ->
+                while (c.moveToNext()) if (c.getString(2)?.startsWith("image/") == true)
+                    out.add(Foto(DocumentsContract.buildDocumentUriUsingTree(t, c.getString(0)), c.getString(1) ?: "", c.getLong(3)))
+            }
+        } else {                                                 // DCIM/Macro
+            val base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val colonna = if (Build.VERSION.SDK_INT >= 29) "relative_path" else "_data"
+            val filtro = if (Build.VERSION.SDK_INT >= 29) "DCIM/Macro/%" else "%/DCIM/Macro/%"
+            act.contentResolver.query(base, arrayOf("_id", "_display_name", "date_added"), "$colonna LIKE ?", arrayOf(filtro), null)?.use { c ->
+                while (c.moveToNext())
+                    out.add(Foto(android.content.ContentUris.withAppendedId(base, c.getLong(0)), c.getString(1) ?: "", c.getLong(2)))
+            }
+        }
+        return out
+    }
+
+    private fun miniatura(u: Uri): Bitmap? = try {
+        fun apri() = act.contentResolver.openInputStream(u)!!
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        apri().use { BitmapFactory.decodeStream(it, null, o) }
+        o.inSampleSize = max(1, min(o.outWidth, o.outHeight) / 300)
+        o.inJustDecodeBounds = false
+        val bm = apri().use { BitmapFactory.decodeStream(it, null, o) }!!
+        val gradi = try {
+            when (apri().use { android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1) }) {
+                3 -> 180f; 6 -> 90f; 8 -> 270f; else -> 0f
+            }
+        } catch (t: Throwable) { 0f }
+        Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, Matrix().apply { postRotate(gradi) }, true)
+    } catch (t: Throwable) { null }
+
+    private val adattatore = object : android.widget.BaseAdapter() {
+        override fun getCount() = foto.size
+        override fun getItem(i: Int) = foto[i]
+        override fun getItemId(i: Int) = i.toLong()
+        override fun getView(i: Int, vecchia: View?, parent: ViewGroup): View {
+            val riquadro = vecchia as? FrameLayout ?: FrameLayout(act).apply {
+                addView(ImageView(act).apply { scaleType = ImageView.ScaleType.CENTER_CROP }, FrameLayout.LayoutParams(MP, MP))
+            }
+            val lato = act.resources.displayMetrics.widthPixels / 3
+            riquadro.layoutParams = android.widget.AbsListView.LayoutParams(MP, lato)
+            val bordo = if (i == ultima) dp(4) else 0            // cornice verde sull'ultima scattata
+            riquadro.setPadding(bordo, bordo, bordo, bordo)
+            riquadro.setBackgroundColor(if (i == ultima) GREEN else 0xFF1C1C1E.toInt())
+            val img = riquadro.getChildAt(0) as ImageView
+            val u = foto[i].uri
+            img.tag = u
+            val pronta = memoria.get(u.toString())
+            img.setImageBitmap(pronta)
+            if (pronta == null && !exec.isShutdown) exec.execute {
+                val bm = miniatura(u) ?: return@execute
+                memoria.put(u.toString(), bm)
+                act.runOnUiThread { if (img.tag == u) img.setImageBitmap(bm) }
+            }
+            return riquadro
+        }
     }
 }
