@@ -94,7 +94,7 @@ private val GREEN = 0xFF1FE01F.toInt()
 // Cambia questo numero a ogni modifica: compare nelle impostazioni e dice subito quale versione è installata.
 private const val TORCH_SETTLE_MS = 600L    // modalità torcia: attesa minima perché l'esposizione automatica si assesti con il LED acceso
 private const val PRECAP_TIMEOUT_MS = 2500L // flash vero: tempo massimo di attesa della misura preliminare
-private const val BUILD_TAG = "build 90 · galleria"
+private const val BUILD_TAG = "build 91 · condividi: bokeh o editor"
 private val MULS = floatArrayOf(1f, 0.7f, 0.55f)   // moltiplicatori della distanza minima di fuoco
 
 /** Slider verticale. f = 0 in alto, 1 in basso. shutterLook = aspetto da pulsante di scatto (fuoco). */
@@ -839,11 +839,19 @@ class MainActivity : Activity() {
         if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return     // riaperta dalle app recenti: non si ricarica
         val u = i.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM) ?: return
         i.action = null                                                            // si usa una volta sola
-        when {
-            !bkEngineOk -> toast("Filtro bokeh non disponibile: OpenCV non si è avviato")
-            (bkStage != 0 && bkStage != 4) || (bkStage == 0 && busy) -> toast("Prima termina l'operazione in corso")
-            else -> bkOpenPhoto(u)
-        }
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Apri la foto")
+            .setMessage("Come vuoi modificarla?")
+            .setPositiveButton("Bokeh") { _, _ ->
+                when {
+                    !bkEngineOk -> toast("Filtro bokeh non disponibile: OpenCV non si è avviato")
+                    (bkStage != 0 && bkStage != 4) || (bkStage == 0 && busy) -> toast("Prima termina l'operazione in corso")
+                    else -> bkOpenPhoto(u)
+                }
+            }
+            .setNeutralButton("Editor") { _, _ -> apriEditor(u) }
+            .setNegativeButton("Annulla", null)
+            .show()
     }
 
     override fun onResume() {
